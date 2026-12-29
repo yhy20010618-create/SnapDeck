@@ -1,5 +1,3 @@
-> **源码发布状态**　当前仓库用于私下核对代码来源与分发许可，公开发布已暂停。下列授权方案待确认，已有第三方许可及此前依法取得的权利不受影响。
-
 <p align="center">
   <img alt="" src="assets/icon/128.png" width="88">
 </p>
@@ -69,4 +67,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 ## 许可
 
-仅 SnapDeck 自有且有权授权的代码考虑采用 [Mozilla Public License 2.0](LICENSE)。第三方依赖、模型和运行库适用各自条款，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
+SnapDeck 自有源码采用 [Mozilla Public License 2.0](LICENSE)，版权声明见 [NOTICE](NOTICE)。可以使用、修改和商用。分发包含受许可代码的可执行程序时，请向接收者说明如何获取相应的 MPL 源码，包括你对这些文件的修改。
+
+项目保留 [Sniplite 的 MIT 许可声明](docs/licenses/Sniplite-1.6.2-MIT.txt)。第三方代码、模型和运行库适用各自条款，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
