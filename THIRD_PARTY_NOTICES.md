@@ -10,6 +10,16 @@ SnapDeck 的源码许可仅覆盖项目自身有权授权的部分。第三方�
 | ONNX Runtime | 本机执行 OCR 模型，见[上游许可证](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)及[第三方声明](https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt) |
 | Microsoft Visual C++ 运行库 | OCR 扩展包的运行依赖。请核对[微软再分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)。微软数字签名用于确认文件来源，分发权限需另行确认 |
 
+## Sniplite 1.6.2
+
+SnapDeck 开发时参考了 [Sniplite 1.6.2](https://github.com/MrTangLuyao/sniplite/tree/v1.6.2)。为保留上游署名和许可，仓库附有该版本的 [MIT 许可原文](docs/licenses/Sniplite-1.6.2-MIT.txt)。
+
+Copyright (c) 2026 sniplite contributors
+
+如分发内容包含 Sniplite 的 MIT 授权代码或其实质性部分，请随附该版权声明及完整许可。SnapDeck 自有代码的许可不取代上游许可。
+
+Sniplite 桌面包中的运行库与模型有各自的权利人，详见[上游 OCR 组件说明](https://github.com/MrTangLuyao/sniplite/blob/v1.6.2/res/ocr-notice.txt)。SnapDeck 的 OCR 扩展包使用 ONNX Runtime 和 Microsoft Visual C++ 运行库，这些组件的分发需要分别核对许可。
+
 ## 分发时需要保留的材料
 
 - 仓库附有 Microsoft.Web.WebView2 1.0.2903.40 原包中的[许可证](docs/licenses/WebView2-LICENSE.txt)和[第三方声明](docs/licenses/WebView2-NOTICE.txt)。分发内嵌该 SDK 的可执行程序时，请将所需声明随文档或其他分发材料一并提供。
