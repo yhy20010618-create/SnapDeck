@@ -63,7 +63,7 @@ namespace TableClipImg
         private int _frameCount, _lastAcceptedDy, _staticWatermarkBinCount;
         private FrameBuffer _prevFrame;
         private readonly List<StripChunk> _committedStrips = new List<StripChunk>();
-        private byte[] _staticBinVotes;
+        private byte[] _staticBinVotes, _candidateVotes;
         private byte[] _pairStaticMask;
         private double[] _coarseScores;
         private bool[] _coarseTaken;
@@ -110,6 +110,7 @@ namespace TableClipImg
                 _lastAcceptedDy = 0;
                 _staticWatermarkBinCount = 0;
                 _staticBinVotes = new byte[_frameHeight * _bins];
+                _candidateVotes = new byte[_staticBinVotes.Length];
                 _pairStaticMask = new byte[_frameHeight * _bins];
                 _coarseScores = new double[_frameHeight + 1];
                 _coarseTaken = new bool[_frameHeight + 1];
@@ -140,20 +141,11 @@ namespace TableClipImg
                 mTop = Math.Min(mTop, _frameHeight / 4);
                 mBot = Math.Min(mBot, _frameHeight / 5);
             }
-            if (!_hasDetectedSticky)
-            {
-                _stickyHeader = mTop;
-                _stickyFooter = mBot;
-                _hasDetectedSticky = true;
-            }
-            else
-            {
-                if (mTop < _stickyHeader) _stickyHeader = mTop;
-                if (mBot < _stickyFooter) _stickyFooter = mBot;
-            }
-
-            int activeTop = _stickyHeader;
-            int activeBottom = _frameHeight - _stickyFooter;
+            // A loading frame may hide both bars. Do not shrink the accepted layout
+            // or accumulate watermark votes until the new frame actually aligns.
+            int activeTop = _hasDetectedSticky ? Math.Min(mTop, prevStickyHeader) : mTop;
+            int footer = _hasDetectedSticky ? Math.Min(mBot, prevStickyFooter) : mBot;
+            int activeBottom = _frameHeight - footer;
             int activeH = activeBottom - activeTop;
             if (activeH < 24)
             {
@@ -172,7 +164,7 @@ namespace TableClipImg
             if (matchBottom - matchTop < 48) { matchTop = activeTop; matchBottom = activeBottom; }
 
             // Update static fullscreen watermark / floating-overlay suppression mask
-            UpdateStaticOverlayMask(_prevFrame, cur, matchTop, matchBottom);
+            int candidateStaticCount = PrepareStaticOverlayMask(_prevFrame, cur, matchTop, matchBottom);
 
             double bestMad, cleanMad, texMad, secondMad;
             int texSamples;
@@ -233,6 +225,13 @@ namespace TableClipImg
             int appended = Math.Min(dy, MaxStitchedHeight - TotalHeight);
             CommitStitchedTransition(_prevFrame, cur, activeTop, activeBottom, dy);
 
+            _stickyHeader = activeTop;
+            _stickyFooter = footer;
+            _hasDetectedSticky = true;
+            _staticWatermarkBinCount = candidateStaticCount;
+            byte[] oldVotes = _staticBinVotes;
+            _staticBinVotes = _candidateVotes;
+            _candidateVotes = oldVotes;
             _prevFrame = cur;
             _lastAcceptedDy = dy;
             _frameCount++;
@@ -521,7 +520,7 @@ namespace TableClipImg
             return fb;
         }
 
-        private void UpdateStaticOverlayMask(FrameBuffer prev, FrameBuffer cur, int activeTop, int activeBottom)
+        private int PrepareStaticOverlayMask(FrameBuffer prev, FrameBuffer cur, int activeTop, int activeBottom)
         {
             int bins = _bins;
             int yStart = Math.Max(activeTop, 3);
@@ -530,7 +529,8 @@ namespace TableClipImg
 
             byte[] pLuma = prev.BinLuma, cLuma = cur.BinLuma;
             byte[] pGrad = prev.BinGrad, cGrad = cur.BinGrad;
-            byte[] votes = _staticBinVotes, mask = _pairStaticMask;
+            Array.Copy(_staticBinVotes, _candidateVotes, _staticBinVotes.Length);
+            byte[] votes = _candidateVotes, mask = _pairStaticMask;
 
             int staticCount = 0;
             for (int y = yStart; y <= yEnd; y++)
@@ -580,7 +580,7 @@ namespace TableClipImg
                     }
                 }
             }
-            _staticWatermarkBinCount = staticCount;
+            return staticCount;
         }
 
         private static double ComputeRowMad(FrameBuffer a, int ya, FrameBuffer b, int yb)
@@ -1178,6 +1178,7 @@ namespace TableClipImg
             _prevFrame = null;
             _committedStrips.Clear();
             _staticBinVotes = null;
+            _candidateVotes = null;
             _pairStaticMask = null;
             _coarseScores = null;
             _coarseTaken = null;

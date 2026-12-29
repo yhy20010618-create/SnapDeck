@@ -91,7 +91,7 @@ try {
         $args += $testFiles
     }
 
-    Write-Output "Building SnapDeck v3.3.17 ($outExe, WithTests=$WithTests) ..."
+    Write-Output "Building SnapDeck v3.3.18 ($outExe, WithTests=$WithTests) ..."
     & $csc @args
     if ($LASTEXITCODE -ne 0) {
         throw "csc failed with exit code $LASTEXITCODE"

@@ -26,6 +26,13 @@ jobs:
         run: .\tools\restore-webview2.ps1
       - name: Build production executable
         run: .\build.ps1
+      - name: Automatic scroll capture regression
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'ScrollTests.exe'
+          .\build.ps1 -WithTests -OutExePath $exe
+          $assembly = [Reflection.Assembly]::LoadFrom($exe)
+          $suite = $assembly.GetType('TableClipImg.SnapDeckSelfTests', $true)
+          $suite.GetMethod('RunAutoScrollRegression').Invoke($null, @())
       - name: Isolated clipboard tests
         run: .\tests\ClipIsolation\Run.ps1
       - name: Isolated clipboard tests with reduced slide limit

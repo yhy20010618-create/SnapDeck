@@ -1757,10 +1757,10 @@ namespace TableClipImg
                     }
                 }
 
-                // Version sanity check for 3.3.17.0
+                // Version sanity check for 3.3.18.0
                 Version curVer = UpdateManager.GetCurrentVersion();
-                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 17 || curVer.Revision != 0 ||
-                    UpdateManager.FormatShortVersion(curVer) != "v3.3.17")
+                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 18 || curVer.Revision != 0 ||
+                    UpdateManager.FormatShortVersion(curVer) != "v3.3.18")
                 {
                     failures.Add("FAIL_5G_VersionMismatch(" + curVer + ")");
                 }

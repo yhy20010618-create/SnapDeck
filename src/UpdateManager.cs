@@ -85,7 +85,7 @@ namespace TableClipImg
         public static Version GetCurrentVersion()
         {
             try { Version v = Assembly.GetExecutingAssembly().GetName().Version; if (v != null) return v; } catch { }
-            return new Version(3, 3, 17, 0);
+            return new Version(3, 3, 18, 0);
         }
 
         public static string FormatShortVersion(Version v)

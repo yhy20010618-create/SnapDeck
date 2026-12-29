@@ -652,8 +652,11 @@ namespace TableClipImg
         private bool _suppressHoverLeave = false;
         private bool _lastPulseUsedPostMessage = false;
         private int _postMsgProbeCount = 0;
-        private int _lowConfRetries = 0;
-        private int _adaptiveNotches = 4;
+        // Wheel distance varies with the app, zoom and Windows settings. Measure before accelerating.
+        private int _adaptiveNotches = 1;
+        private static readonly int[] SettleRetryMs = { 120, 200, 320, 480 };
+        private int _lowConfRetries;
+        private bool _awaitingMotion;
         private int _displayHeightPx;
         private IntPtr _targetScrollHwnd = IntPtr.Zero;
         private uint _ownPid;
@@ -1003,7 +1006,7 @@ namespace TableClipImg
             _startupTimer.Stop();
             if (IsDisposed || _isClosing) return;
 
-            ResolveTargetScrollHwnd();
+            if (!_headlessTestMode) ResolveTargetScrollHwnd();
             ScrollFrameResult first = CaptureAndStitchFrame();
             if (first != null && first.Status == ScrollFrameStatus.ReachedMaxHeight)
                 TransitionToState(ScrollCaptureState.ReachedMaxHeight);
@@ -1148,6 +1151,8 @@ namespace TableClipImg
             if (_isClosing || _state == ScrollCaptureState.ReachedMaxHeight) return;
             _autoScrollTimer.Stop();
             _settleTimer.Stop();
+            _awaitingMotion = false;
+            _lowConfRetries = 0;
             _engine.ResetUnchangedStreak();
             _state = ScrollCaptureState.ManualScrolling;
             UpdateToggleButtonSpec();
@@ -1169,7 +1174,15 @@ namespace TableClipImg
             }
             _autoScrollTimer.Stop();
             SendScrollPulseToTarget();
-            _settleTimer.Interval = 185;
+            if (_isClosing || _state != ScrollCaptureState.Scrolling) return;
+            _awaitingMotion = true;
+            ScheduleSettle(185);
+        }
+
+        private void ScheduleSettle(int delayMs)
+        {
+            _autoScrollTimer.Stop();
+            _settleTimer.Interval = delayMs;
             _settleTimer.Start();
         }
 
@@ -1185,6 +1198,8 @@ namespace TableClipImg
         private void HandleAutoFrameResult(ScrollFrameResult r)
         {
             if (_isClosing || _state != ScrollCaptureState.Scrolling) return;
+            bool firstRead = _awaitingMotion;
+            _awaitingMotion = false;
             if (r == null)
             {
                 _autoScrollTimer.Interval = 140;
@@ -1207,32 +1222,40 @@ namespace TableClipImg
             if (r.Status == ScrollFrameStatus.Stitched)
             {
                 _postMsgProbeCount = 0;
+                // Leave ample overlap, excluding fixed bars. Accelerate by at most one notch
+                // per clean pulse, but slow down immediately if the measured shift grows.
+                int activeH = _captureRect.Height - r.StickyHeaderHeight - r.StickyFooterHeight;
+                int target = (int)(0.45 * activeH * _adaptiveNotches / Math.Max(1, r.DeltaY));
+                int limit = firstRead ? Math.Min(10, _adaptiveNotches + 1) : _adaptiveNotches;
+                _adaptiveNotches = Math.Max(1, Math.Min(limit, target));
                 _lowConfRetries = 0;
-                int activeH = Math.Max(60, _captureRect.Height - r.StickyHeaderHeight - r.StickyFooterHeight);
-                int targetLo = Math.Max(70, activeH * 26 / 100);
-                int targetHi = Math.Max(140, activeH * 56 / 100);
-                if (r.DeltaY > targetHi && _adaptiveNotches > 1) _adaptiveNotches--;
-                else if (r.DeltaY < targetLo && _adaptiveNotches < 10) _adaptiveNotches++;
 
                 _autoScrollTimer.Interval = 125;
                 _autoScrollTimer.Start();
                 return;
             }
 
-            if (r.Status == ScrollFrameStatus.LowConfidenceSkip)
+            if (r.Status == ScrollFrameStatus.LowConfidenceSkip || r.Status == ScrollFrameStatus.ScrolledUp)
             {
-                if (_lowConfRetries < 1)
+                // Loading placeholders and animations can outlast the first two reads.
+                // Re-read in place without advancing the wheel or replacing the accepted anchor.
+                if (_lowConfRetries < SettleRetryMs.Length)
                 {
-                    _lowConfRetries++;
-                    _settleTimer.Interval = 120;
-                    _settleTimer.Start();
+                    ScheduleSettle(SettleRetryMs[_lowConfRetries++]);
                     return;
                 }
-                _lowConfRetries = 0;
-                if (_adaptiveNotches > 2) _adaptiveNotches--;
-                // A second unalignable frame cannot justify another blind wheel pulse.
-                // Keep the last good preview and allow manual recovery or resume.
+                _adaptiveNotches = 1;
                 TransitionToState(ScrollCaptureState.Paused);
+                return;
+            }
+
+            _lowConfRetries = 0;
+            if (firstRead && r.Status == ScrollFrameStatus.Unchanged && r.UnchangedStreak == 1)
+            {
+                // A slow app can still show the previous page. Give this pulse extra time,
+                // counting its two reads as only one attempt towards the bottom.
+                _engine.ResetUnchangedStreak();
+                ScheduleSettle(350);
                 return;
             }
 
@@ -1243,8 +1266,7 @@ namespace TableClipImg
                 {
                     _postMsgProbeCount = 1;
                     SendAtomicCursorBounceWheel(-120 * _adaptiveNotches);
-                    _settleTimer.Interval = 185;
-                    _settleTimer.Start();
+                    ScheduleSettle(350);
                     return;
                 }
             }
@@ -1256,7 +1278,7 @@ namespace TableClipImg
         private void OnManualCaptureDebounceTick(object sender, EventArgs e)
         {
             _manualCaptureDebounce.Stop();
-            if (_isClosing) return;
+            if (_isClosing || _state != ScrollCaptureState.ManualScrolling) return;
             ScrollFrameResult r = CaptureAndStitchFrame();
             if (r != null && r.Status == ScrollFrameStatus.ReachedMaxHeight)
             {
@@ -1284,6 +1306,9 @@ namespace TableClipImg
         private void SendScrollPulseToTarget()
         {
             int wheelDelta = -120 * _adaptiveNotches;
+#if SNAPDECK_TESTS
+            if (_headlessTestMode && WheelForTest != null) WheelForTest(wheelDelta);
+#endif
             if (_headlessTestMode) return;
 
             if (!ShouldUsePostMessageForCursor(Cursor.Position))
@@ -1338,9 +1363,18 @@ namespace TableClipImg
             SendInput(1, inputs, Marshal.SizeOf(typeof(MOUSEINPUT_WRAPPER)));
         }
 
+#if SNAPDECK_TESTS
+        internal Func<Bitmap> ReadFrameForTest;
+        internal Action<int> WheelForTest;
+#endif
+
         private ScrollFrameResult CaptureAndStitchFrame()
         {
-            using (Bitmap frame = ScreenCaptureHelper.CaptureScreenRegion(_captureRect))
+            using (Bitmap frame =
+#if SNAPDECK_TESTS
+                _headlessTestMode ? (ReadFrameForTest == null ? null : ReadFrameForTest()) :
+#endif
+                ScreenCaptureHelper.CaptureScreenRegion(_captureRect))
             {
                 if (frame == null)
                 {
@@ -1389,6 +1423,7 @@ namespace TableClipImg
             if (nextState != ScrollCaptureState.ManualScrolling)
             {
                 _manualIdleTimer.Stop();
+                _manualCaptureDebounce.Stop();
             }
             UpdateToggleButtonSpec();
             if (_previewForm != null && !_previewForm.IsDisposed) _previewForm.SetStateOnly(_state);
@@ -1418,7 +1453,8 @@ namespace TableClipImg
                 {
                     b.Icon = VectorIcon.Play;
                     b.Label = "继续";
-                    b.Tooltip = _state == ScrollCaptureState.ReachedBottom ? "继续尝试自动滚动 (Space)" : "继续自动滚动 (Space)";
+                    b.Tooltip = _state == ScrollCaptureState.ReachedBottom ? "继续尝试自动滚动 (Space)"
+                        : _lowConfRetries >= SettleRetryMs.Length ? "画面未对齐，请稍向上滚动后继续" : "继续自动滚动 (Space)";
                 }
                 break;
             }
@@ -1433,11 +1469,15 @@ namespace TableClipImg
             }
             else
             {
+                bool recheck = _state != ScrollCaptureState.ReachedBottom;
                 _engine.ResetUnchangedStreak();
                 _postMsgProbeCount = 0;
                 _lowConfRetries = 0;
+                _adaptiveNotches = 1;
+                _awaitingMotion = false;
                 TransitionToState(ScrollCaptureState.Scrolling);
                 if (_engine.TotalHeight == 0) _startupTimer.Start();
+                else if (recheck) ScheduleSettle(115);
                 else
                 {
                     _autoScrollTimer.Interval = 35;

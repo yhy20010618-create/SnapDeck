@@ -331,6 +331,159 @@ namespace TableClipImg
             }
         }
 
+        // Drive the actual startup, wheel and settle handlers without desktop input or real timers.
+        private static Timer ScrollTimer(ScrollCaptureOverlay overlay, string name)
+        {
+            return (Timer)typeof(ScrollCaptureOverlay).GetField(name, PrivateMember).GetValue(overlay);
+        }
+
+        private static void TickScroll(ScrollCaptureOverlay overlay, string timer, string handler)
+        {
+            Timer target = ScrollTimer(overlay, timer);
+            RequireCapture(target.Enabled, "timer not scheduled: " + timer + " (" + overlay.CurrentState + ")");
+            CallCapture(overlay, handler, target, EventArgs.Empty);
+        }
+
+        private static void VerifyAutoScrollSteps(int h, int pixelsPerNotch, int top, int footer)
+        {
+            const int w = 321;
+            using (var overlay = new ScrollCaptureOverlay(new Rectangle(10, 20, w, h), true, false, new Rectangle(0, 0, 1920, 1200)))
+            {
+                int y = 0, pulses = 0, largest = 0;
+                overlay.ReadFrameForTest = delegate { return CaptureFrame(w, h, y, top, footer); };
+                overlay.WheelForTest = delegate(int delta)
+                {
+                    RequireCapture(delta < 0 && delta % 120 == 0, "wrong wheel delta");
+                    int step = -delta / 120;
+                    largest = Math.Max(step, largest);
+                    y += step * pixelsPerNotch;
+                    pulses++;
+                };
+                CallCapture(overlay, "OnStartupTick", null, EventArgs.Empty);
+                for (int i = 0; i < 6; i++)
+                {
+                    TickScroll(overlay, "_autoScrollTimer", "OnAutoScrollTick");
+                    TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                    RequireCapture(overlay.CurrentState == ScrollCaptureState.Scrolling && pulses == i + 1
+                        && overlay.TotalStitchedHeight == h + y, "missed rows h=" + h + " step=" + i + " y=" + y);
+                }
+                if (h >= 800) RequireCapture(largest > 1, "no acceleration on tall page");
+                overlay.SimulateClickButtonForTest("confirm");
+                using (var result = overlay.Outcome) CheckCaptureRows(result.Image, w, h + y, 0, footer);
+            }
+        }
+
+        private static void VerifyAutoScrollDelay(bool blank, int top = 0, int footer = 0)
+        {
+            using (var overlay = new ScrollCaptureOverlay(new Rectangle(10, 20, 321, 320), true, false, new Rectangle(0, 0, 1920, 1080)))
+            {
+                int pulses = 0, pending = blank ? 3 : 1;
+                overlay.WheelForTest = delegate { pulses++; };
+                overlay.ReadFrameForTest = delegate
+                {
+                    if (pulses == 0) return CaptureFrame(321, 320, 0, top, footer);
+                    if (pending-- > 0) return blank ? new Bitmap(321, 320) : CaptureFrame(321, 320, 0, top, footer);
+                    return CaptureFrame(321, 320, 100, top, footer);
+                };
+                CallCapture(overlay, "OnStartupTick", null, EventArgs.Empty);
+                TickScroll(overlay, "_autoScrollTimer", "OnAutoScrollTick");
+                while (pending > 0)
+                {
+                    TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                    RequireCapture(!ScrollTimer(overlay, "_autoScrollTimer").Enabled && overlay.IsAutoScrollRunning
+                        && overlay.TotalStitchedHeight == 320, "moved or paused while loading, blank=" + blank);
+                }
+                TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                RequireCapture(pulses == 1 && overlay.TotalStitchedHeight == 420, "lost delayed frame");
+                for (int i = 0; i < 3; i++)
+                {
+                    TickScroll(overlay, "_autoScrollTimer", "OnAutoScrollTick");
+                    for (int j = 0; j < 3 && ScrollTimer(overlay, "_settleTimer").Enabled; j++)
+                        TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                }
+                RequireCapture(pulses == 4 && overlay.CurrentState == ScrollCaptureState.ReachedBottom
+                    && !overlay.IsAutoScrollRunning, "false bottom or extra pulse");
+                overlay.SimulateClickButtonForTest("confirm");
+                using (var result = overlay.Outcome) CheckCaptureRows(result.Image, 321, 420, 0, footer);
+            }
+        }
+
+        private static void VerifyStickyRetry()
+        {
+            using (var engine = new ScrollCaptureEngine())
+            using (Bitmap first = CaptureFrame(321, 320, 0, 50, 30))
+            using (Bitmap second = CaptureFrame(321, 320, 100, 50, 30))
+            using (Bitmap third = CaptureFrame(321, 320, 200, 50, 30))
+            using (Bitmap blank = new Bitmap(321, 320))
+            {
+                engine.AddFrame(first);
+                engine.AddFrame(second);
+                int votes = engine.StaticWatermarkBinCount;
+                for (int i = 0; i < 3; i++)
+                {
+                    RequireCapture(engine.AddFrame(blank).Status == ScrollFrameStatus.LowConfidenceSkip &&
+                        engine.StickyHeaderHeight == 50 && engine.StickyFooterHeight == 30 &&
+                        engine.StaticWatermarkBinCount == votes, "loading frame corrupted sticky layout");
+                }
+                RequireCapture(engine.AddFrame(third).DeltaY == 100, "lost sticky alignment");
+                using (var image = engine.BuildFinalImage()) CheckCaptureRows(image, 321, 520, 0, 30);
+            }
+        }
+
+        private static void VerifyAutoScrollInterruption(bool manual)
+        {
+            using (var overlay = new ScrollCaptureOverlay(new Rectangle(10, 20, 321, 320), true, false, new Rectangle(0, 0, 1920, 1080)))
+            {
+                int pulses = 0, reads = 0;
+                overlay.WheelForTest = delegate { pulses++; };
+                overlay.ReadFrameForTest = delegate
+                {
+                    reads++;
+                    if (reads == 2) return new Bitmap(321, 320);
+                    return CaptureFrame(321, 320, pulses * 100);
+                };
+                CallCapture(overlay, "OnStartupTick", null, EventArgs.Empty);
+                TickScroll(overlay, "_autoScrollTimer", "OnAutoScrollTick");
+                TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                if (manual)
+                {
+                    overlay.SimulateManualWheelForTest();
+                    RequireCapture(overlay.CurrentState == ScrollCaptureState.ManualScrolling && !overlay.IsAutoScrollRunning,
+                        "manual wheel did not take over");
+                    TickScroll(overlay, "_manualCaptureDebounce", "OnManualCaptureDebounceTick");
+                    overlay.SimulateManualIdleEndForTest();
+                }
+                else overlay.SimulateClickButtonForTest("toggle");
+                CallCapture(overlay, "OnSettleTick", null, EventArgs.Empty);
+                CallCapture(overlay, "OnAutoScrollTick", null, EventArgs.Empty);
+                RequireCapture(overlay.CurrentState == ScrollCaptureState.Paused && !overlay.IsAutoScrollRunning
+                    && reads == (manual ? 3 : 2) && pulses == 1, "stale callback after interruption");
+                overlay.SimulateClickButtonForTest("toggle");
+                TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                RequireCapture(overlay.TotalStitchedHeight == 420 && pulses == 1, "resume skipped pending content");
+                TickScroll(overlay, "_autoScrollTimer", "OnAutoScrollTick");
+                TickScroll(overlay, "_settleTimer", "OnSettleTick");
+                RequireCapture(pulses == 2 && overlay.TotalStitchedHeight == 520, "could not continue");
+                overlay.SimulateClickButtonForTest("confirm");
+                using (var result = overlay.Outcome) CheckCaptureRows(result.Image, 321, 520);
+            }
+        }
+
+        public static void RunAutoScrollRegression()
+        {
+            VerifyAutoScrollSteps(320, 100, 0, 0);
+            VerifyAutoScrollSteps(410, 100, 55, 30);
+            VerifyAutoScrollSteps(820, 90, 0, 0);
+            VerifyAutoScrollSteps(320, 200, 0, 0);
+            VerifyAutoScrollDelay(true);
+            VerifyAutoScrollDelay(false);
+            VerifyAutoScrollDelay(true, 50, 30);
+            VerifyStickyRetry();
+            VerifyCaptureRecovery();
+            VerifyAutoScrollInterruption(false);
+            VerifyAutoScrollInterruption(true);
+        }
+
         private static void VerifyCaptureRecovery()
         {
             using (var overlay = new ScrollCaptureOverlay(new Rectangle(10, 20, 321, 240), true, false, new Rectangle(0, 0, 1920, 1080)))
@@ -341,8 +494,12 @@ namespace TableClipImg
                 overlay.FeedFrameForTest(b);
                 overlay.FeedFrameForTest(blank);
                 overlay.FeedFrameForTest(blank);
+                RequireCapture(overlay.IsAutoScrollRunning, "paused on transient blanks");
+                for (int i = 0; i < 6 && overlay.IsAutoScrollRunning; i++) overlay.FeedFrameForTest(blank);
                 RequireCapture(overlay.CurrentState == ScrollCaptureState.Paused && !overlay.IsAutoScrollRunning, "continued after alignment loss");
                 overlay.TogglePauseResume();
+                RequireCapture(ScrollTimer(overlay, "_settleTimer").Enabled && !ScrollTimer(overlay, "_autoScrollTimer").Enabled,
+                    "resume scrolled past missing rows");
                 overlay.FeedFrameForTest(next);
                 overlay.SimulateClickButtonForTest("confirm");
                 using (var result = overlay.Outcome) CheckCaptureRows(result.Image, 321, 327);
@@ -472,7 +629,7 @@ namespace TableClipImg
             try
             {
                 run("dpi-layout-export", VerifyCaptureScale);
-                run("gap-pause-resume", VerifyCaptureRecovery);
+                run("auto-scroll-wheel-delay-recovery", RunAutoScrollRegression);
                 run("reverse-drag", delegate { VerifyDragCapture(false); });
                 run("outer-edges", VerifyCaptureOuterEdges);
                 run("corner-resize", delegate { VerifyDragCapture(true); });
