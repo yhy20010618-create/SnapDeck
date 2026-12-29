@@ -58,6 +58,9 @@ namespace TableClipImg
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         public delegate int StreamReadDelegate(IntPtr thisPtr, IntPtr pv, uint cb, out uint pcbRead);
 
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        public delegate int StreamSeekDelegate(IntPtr thisPtr, long offset, uint origin, out ulong newPosition);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct BITMAPINFOHEADER
         {

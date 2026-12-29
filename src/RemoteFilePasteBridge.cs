@@ -2038,7 +2038,16 @@ namespace TableClipImg
             out long fileWritten, out string sha256Hex, out bool hitCancel, out bool hitLimit)
         {
             fileWritten = 0; sha256Hex = null; hitCancel = false; hitLimit = false;
-            var streamRead = (Win32Native.StreamReadDelegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(pStream), 3 * IntPtr.Size), typeof(Win32Native.StreamReadDelegate));
+            IntPtr vtable = Marshal.ReadIntPtr(pStream);
+            var streamRead = (Win32Native.StreamReadDelegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size), typeof(Win32Native.StreamReadDelegate));
+            // The provider can leave IStream positioned after its last write. Start
+            // every file (including verification reads) at offset zero when supported.
+            var seek = (Win32Native.StreamSeekDelegate)Marshal.GetDelegateForFunctionPointer(
+                Marshal.ReadIntPtr(vtable, 5 * IntPtr.Size), typeof(Win32Native.StreamSeekDelegate));
+            ulong position;
+            int seekHr = seek(pStream, 0L, 0, out position);
+            if (seekHr >= 0 && position != 0) return "istream-rewind-failed";
+            // Sequential providers may reject Seek. Keep the full length/EOF checks below.
             using (var sha = SHA256.Create())
             using (Stream fs = destPath == null ? Stream.Null : new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamChunkBytes))
             {

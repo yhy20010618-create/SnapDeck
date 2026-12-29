@@ -1960,6 +1960,19 @@ namespace TableClipImg
                     FileResult=new RemoteFileMaterializeResult { Handled=true,BatchDir=orphan } });
                 Check(!Directory.Exists(orphan), "timed-out worker left its batch");
             });
+            foreach (int offset in new[] { 87822, 100, -1 })
+            {
+                Test("virtual attachment starts at " + offset + " (-1 is sequential)", delegate {
+                    byte[] bytes = new byte[87822];
+                    new Random(3320).NextBytes(bytes);
+                    var d = Desc("chat.docx",bytes.Length);
+                    W.Source = new MockMultiFileDataObject(new List<MockVirtualFileSpec> {
+                        new MockVirtualFileSpec {Descriptor=d, Bytes=bytes, StreamStart=offset, Sequential=offset<0} });
+                    var result=F.DispatchRemoteVirtualFileStaAsync(false,null,null,5000,3000,root,true).Result;
+                    Check(result.Kind == RemoteVirtualFileKind.MaterializedFiles &&
+                        ReadBatch(result.FileResult).Single().SequenceEqual(bytes),"stream position: " + result.Error);
+                });
+            }
             Test("WeChat copy preserves actual bytes without a cloud session", delegate {
                 F.SetCloudPcTransferSessionOverrideForTest(false);
                 string dir=Directory.CreateDirectory(Path.Combine(root,"WeChat-source")).FullName;

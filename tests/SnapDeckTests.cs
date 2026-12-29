@@ -3030,12 +3030,15 @@ namespace TableClipImg
             public bool UseHGlobal;
             public int HGlobalExtraPaddingBytes;
             public int StreamMaxChunk;
+            public int StreamStart = 0;
+            public bool Sequential = false;
             public long SyntheticStreamTotalBytes; // >0 generates bytes on the fly without allocating 100MB+
             public Action<int> OnStreamChunkRead;
         }
 
         private sealed class MockStreamingSource : System.Runtime.InteropServices.ComTypes.IStream
         {
+            internal bool Sequential;
             private readonly byte[] _data;
             private readonly long _totalBytes;
             private readonly int _maxChunk;
@@ -3078,6 +3081,7 @@ namespace TableClipImg
 
             public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition)
             {
+                if (Sequential) throw new System.Runtime.InteropServices.COMException("STG_E_INVALIDFUNCTION", unchecked((int)0x80030001));
                 long next = _pos;
                 if (dwOrigin == 0) next = dlibMove;
                 else if (dwOrigin == 1) next = _pos + dlibMove;
@@ -3179,6 +3183,8 @@ namespace TableClipImg
                             throw new System.Runtime.InteropServices.COMException("DV_E_TYMED", unchecked((int)0x80040069));
                         MockStreamingSource stm = new MockStreamingSource(
                             spec.Bytes, spec.SyntheticStreamTotalBytes, spec.StreamMaxChunk, spec.OnStreamChunkRead);
+                        if (spec.StreamStart > 0) stm.Seek(spec.StreamStart, 0, IntPtr.Zero);
+                        stm.Sequential = spec.Sequential;
                         IntPtr pStm = System.Runtime.InteropServices.Marshal.GetComInterfaceForObject(
                             stm, typeof(System.Runtime.InteropServices.ComTypes.IStream));
                         medium = new System.Runtime.InteropServices.ComTypes.STGMEDIUM();
