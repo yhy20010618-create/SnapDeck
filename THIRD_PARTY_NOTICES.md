@@ -10,4 +10,9 @@ SnapDeck 的源码许可仅覆盖项目自身有权授权的部分。第三方�
 | ONNX Runtime | 本机执行 OCR 模型，见[上游许可证](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)及[第三方声明](https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt) |
 | Microsoft Visual C++ 运行库 | OCR 扩展包的运行依赖。请核对[微软再分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)。微软数字签名用于确认文件来源，分发权限需另行确认 |
 
+## 分发时需要保留的材料
+
+- 仓库附有 Microsoft.Web.WebView2 1.0.2903.40 原包中的[许可证](docs/licenses/WebView2-LICENSE.txt)和[第三方声明](docs/licenses/WebView2-NOTICE.txt)。分发内嵌该 SDK 的可执行程序时，请将所需声明随文档或其他分发材料一并提供。
+- OCR 扩展包单独分发。当前版本含 `LICENSE-onnxruntime.txt`、`ThirdPartyNotices-onnxruntime.txt`、`LICENSE-PaddleOCR.txt`。重新打包时，请逐项核对模型、ONNX Runtime 和 VC++ 运行库的来源、许可及必要声明。不能仅凭其他应用中存在相同的 DLL 就推定有权再次分发。
+
 应用图标及工作台示例图用于识别本项目。源码许可不赋予使用第三方商标或以官方名义发布衍生版本的权利。

@@ -1,3 +1,5 @@
+> **源码发布状态**　当前仓库用于私下核对代码来源与分发许可，公开发布已暂停。下列授权方案待确认，已有第三方许可及此前依法取得的权利不受影响。
+
 <p align="center">
   <img alt="" src="assets/icon/128.png" width="88">
 </p>
@@ -63,8 +65,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 - [开发及测试指南](CONTRIBUTING.md) · [提交问题](https://github.com/yhy20010618-create/SnapDeck/issues/new/choose) · [版本记录](CHANGELOG.md)
 - `src/` 包含 WinForms 应用、截图工具、剪贴板处理、OCR 和更新器。测试代码仅加入带 `-WithTests` 的构建。
-- [源码仓库](https://github.com/yhy20010618-create/SnapDeck)从 v3.3.17 开始公开。[程序发行仓库](https://github.com/yhy20010618-create/table-clip-img-releases)继续提供正式程序、签名更新清单和 OCR 扩展包。
+- [源码仓库](https://github.com/yhy20010618-create/SnapDeck)从 v3.3.17 开始整理。[程序发行仓库](https://github.com/yhy20010618-create/table-clip-img-releases)继续提供正式程序、签名更新清单和 OCR 扩展包。
 
 ## 许可
 
-SnapDeck 原创代码使用 [Mozilla Public License 2.0](LICENSE)。分发修改版时，请按许可要求向接收者提供受许可文件的源代码及相应声明。第三方依赖、模型和运行库适用各自条款，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
+仅 SnapDeck 自有且有权授权的代码考虑采用 [Mozilla Public License 2.0](LICENSE)。第三方依赖、模型和运行库适用各自条款，详见[第三方说明](THIRD_PARTY_NOTICES.md)。
