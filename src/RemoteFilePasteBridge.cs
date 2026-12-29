@@ -29,6 +29,9 @@ namespace TableClipImg
         public DateTime WriteTimeUtc;
         public string ContentSha256;
         internal string PendingHashSourcePath;
+        // Recent and active records of the same copy share the original request.
+        // A later copy of the same path must never inherit its background result.
+        internal FileFingerprintItem HashOrigin;
     }
 
     public enum RemoteVirtualFileKind { None = 0, PptPacket = 1, IgnoredOwnPptEcho = 2, MaterializedFiles = 3, Skipped = 4, Cancelled = 5, Failed = 6 }
@@ -545,6 +548,12 @@ namespace TableClipImg
             return true;
         }
 
+        private static string LimitNamePart(string value, int max)
+        {
+            if (value.Length <= max) return value;
+            return value.Substring(0, char.IsHighSurrogate(value[max - 1]) ? max - 1 : max);
+        }
+
         public static string SanitizeFileName(string rawName)
         {
             if (string.IsNullOrWhiteSpace(rawName)) return null;
@@ -564,9 +573,8 @@ namespace TableClipImg
             if (!string.IsNullOrEmpty(stemCheck) && WindowsReservedDeviceNames.Contains(stemCheck)) cleaned = "_" + cleaned;
             if (cleaned.Length > 160)
             {
-                string ext = Path.GetExtension(cleaned);
-                if (ext.Length > 24) ext = ext.Substring(0, 24);
-                string stem = cleaned.Substring(0, Math.Min(cleaned.Length - ext.Length, Math.Max(8, 160 - ext.Length))).TrimEnd(' ', '.');
+                string ext = LimitNamePart(Path.GetExtension(cleaned), 24);
+                string stem = LimitNamePart(Path.GetFileNameWithoutExtension(cleaned), 160 - ext.Length).TrimEnd(' ', '.');
                 cleaned = (string.IsNullOrEmpty(stem) ? "file" : stem) + ext;
             }
             return cleaned;
@@ -615,23 +623,28 @@ namespace TableClipImg
             try
             {
                 if (NativeClipboard.GetClipboardSequenceNumber() != seq || Win32Native.GetClipboardOwner() != owner) return false;
-                if (CF_PREFERRED_DROPEFFECT != 0 && NativeClipboard.IsClipboardFormatAvailable(CF_PREFERRED_DROPEFFECT))
-                {
-                    byte[] effect = Win32Native.TryReadClipboardHGlobalBytes(CF_PREFERRED_DROPEFFECT, 64);
-                    if (effect == null || effect.Length < 4) return false;
-                    uint flags = Win32Native.ReadUInt32LE(effect, 0);
-                    if ((flags & DROPEFFECT_MOVE) != 0 || (flags != 0 && (flags & DROPEFFECT_COPY) == 0)) return false;
-                }
+                uint effect;
+                if (!TryReadCopyEffect(out effect)) return false;
                 if (!virtualOnly)
                 {
                     IntPtr drop = Win32Native.GetClipboardData(NativeClipboard.CF_HDROP);
                     if (drop == IntPtr.Zero) return false;
                     paths = Win32Native.ReadDropFilesFromHGlobal(drop, MaxFilesPerBatch);
-                    if (paths.Count == 0 || paths.Count != Win32Native.DragQueryFile(drop, 0xffffffffu, null, 0)) return false;
+                    if (paths.Count == 0) return false;
                 }
                 return NativeClipboard.GetClipboardSequenceNumber() == seq && Win32Native.GetClipboardOwner() == owner;
             }
             finally { Win32Native.CloseClipboard(); }
+        }
+
+        private static bool TryReadCopyEffect(out uint flags)
+        {
+            flags = 0;
+            if (CF_PREFERRED_DROPEFFECT == 0 || !NativeClipboard.IsClipboardFormatAvailable(CF_PREFERRED_DROPEFFECT)) return true;
+            byte[] effect = Win32Native.TryReadClipboardHGlobalBytes(CF_PREFERRED_DROPEFFECT, 64);
+            if (effect == null || effect.Length < 4) return false;
+            flags = Win32Native.ReadUInt32LE(effect, 0);
+            return (flags & DROPEFFECT_MOVE) == 0 && (flags == 0 || (flags & DROPEFFECT_COPY) != 0);
         }
 
         internal static bool IsImageFile(string path)
@@ -660,6 +673,41 @@ namespace TableClipImg
             }
         }
 
+        private static bool IsLocalWeChatPath(string path)
+        {
+            return !string.IsNullOrEmpty(path) && path.Length >= 3 && path[1] == ':' && path[2] == '\\' &&
+                path.IndexOf(':', 2) < 0 && new DriveInfo(path.Substring(0, 1)).DriveType == DriveType.Fixed;
+        }
+
+        // A missing/placeholder path can coexist with valid paths. Verify every
+        // available original before replacing the entire selection with streams.
+        internal static bool MatchesWeChatSelection(IList<string> originals, RemoteFileMaterializeResult files, Func<bool> stale)
+        {
+            if (originals.Count != files.LocalFilePaths.Count) return false;
+            for (int i = 0; i < originals.Count; i++)
+            {
+                string path = originals[i];
+                if (stale() || !IsLocalWeChatPath(path) || IsPathInsideDropCache(path) ||
+                    !string.Equals(Path.GetFileName(files.LocalFilePaths[i]), Path.GetFileName(path), StringComparison.OrdinalIgnoreCase))
+                    return false;
+                FileAttributes attrs;
+                try { attrs = File.GetAttributes(path); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
+                if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0) return false;
+                var fi = new FileInfo(path);
+                long length = fi.Length;
+                if (EmptyDocument(fi.Name, length)) continue;
+                DateTime modified = fi.LastWriteTimeUtc;
+                if (length != files.ActualFileSizes[i] || string.IsNullOrEmpty(files.ActualFileSha256s[i]) ||
+                    !string.Equals(TryComputeFileSha256Hex(path), files.ActualFileSha256s[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+                fi.Refresh();
+                if (!fi.Exists || fi.Length != length || fi.LastWriteTimeUtc != modified) return false;
+            }
+            return !stale();
+        }
+
         public static LockedShadowResult CreateShadowCopiesForLockedFiles(
             IList<string> filePaths, uint preferredDropEffect = 0, Func<bool> isCancelled = null, string overrideDropRoot = null,
             bool weChatCopy = false)
@@ -674,6 +722,7 @@ namespace TableClipImg
             res.TotalCount = filePaths.Count;
 
             long[] declaredSizes = new long[filePaths.Count];
+            DateTime[] sourceTimes = new DateTime[filePaths.Count];
             string[] fileNames = new string[filePaths.Count];
             long declaredBatchTotal = 0;
             for (int i = 0; i < filePaths.Count; i++)
@@ -684,8 +733,7 @@ namespace TableClipImg
                 if (IsPathInsideDropCache(p) || (!string.IsNullOrEmpty(overrideDropRoot) && IsPathInsideDirectory(p, overrideDropRoot))) { res.Skipped = true; res.SkipReason = "inside-drop-cache"; return res; }
                 try
                 {
-                    if (weChatCopy && (p.Length < 3 || p[1] != ':' || p[2] != '\\' || p.IndexOf(':', 2) >= 0 ||
-                        new DriveInfo(p.Substring(0, 1)).DriveType != DriveType.Fixed))
+                    if (weChatCopy && !IsLocalWeChatPath(p))
                     { res.Skipped = true; res.SkipReason = "non-local-path"; return res; }
                     if (Directory.Exists(p)) { res.Skipped = true; res.SkipReason = "contains-directory"; return res; }
                     FileInfo fi = new FileInfo(p);
@@ -695,6 +743,7 @@ namespace TableClipImg
                     if (weChatCopy && EmptyDocument(fi.Name, fi.Length))
                     { res.Skipped = true; res.SkipReason = "empty-document"; return res; }
                     if (fi.Length < 0 || fi.Length > MaxBatchTotalBytes || declaredBatchTotal > MaxBatchTotalBytes - fi.Length) { res.Skipped = true; res.SkipReason = "exceeds-100mb-limit"; return res; }
+                    sourceTimes[i] = fi.LastWriteTimeUtc;
                     declaredSizes[i] = fi.Length; fileNames[i] = fi.Name; declaredBatchTotal += fi.Length;
                 }
                 catch { res.Skipped = true; res.SkipReason = "stat-failed"; return res; }
@@ -725,13 +774,10 @@ namespace TableClipImg
                     if (!isLocked[i])
                     {
                         res.FinalPaths.Add(srcPath);
-                        DateTime wt = DateTime.MinValue;
-                        bool hasWt = false;
-                        try { wt = File.GetLastWriteTimeUtc(srcPath); hasWt = true; } catch { }
                         res.OutgoingFingerprints.Add(new FileFingerprintItem
                         {
                             FileName = fileNames[i], HasSize = true, Size = declaredSizes[i],
-                            HasWriteTime = hasWt, WriteTimeUtc = wt,
+                            HasWriteTime = true, WriteTimeUtc = sourceTimes[i],
                             ContentSha256 = TryComputeFileSha256Hex(srcPath)
                         });
                         continue;
@@ -741,9 +787,6 @@ namespace TableClipImg
                     string destPath = AllocateUniquePathInBatch(batchDir, safeName, usedLowerNames);
                     long fileCopied = 0;
                     string copiedSha = null;
-                    DateTime srcWt = DateTime.MinValue;
-                    bool hasSrcWt = false;
-                    try { srcWt = File.GetLastWriteTimeUtc(srcPath); hasSrcWt = true; } catch { }
                     using (var sha = SHA256.Create())
                     using (var srcFs = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, StreamChunkBytes))
                     using (var dstFs = new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamChunkBytes))
@@ -760,8 +803,7 @@ namespace TableClipImg
                         copiedSha = BytesToLowerHex(sha.Hash);
                         dstFs.Flush();
                     }
-                    if (weChatCopy && (fileCopied != declaredSizes[i] || !hasSrcWt ||
-                        File.GetLastWriteTimeUtc(srcPath) != srcWt))
+                    if (fileCopied != declaredSizes[i])
                     { res.Skipped = true; res.SkipReason = "source-changing"; return res; }
                     copiedLockedBytes += fileCopied;
                     string destName = Path.GetFileName(destPath);
@@ -770,10 +812,17 @@ namespace TableClipImg
                     res.OutgoingFingerprints.Add(new FileFingerprintItem
                     {
                         FileName = destName, HasSize = true, Size = fileCopied,
-                        HasWriteTime = hasSrcWt, WriteTimeUtc = srcWt, ContentSha256 = copiedSha
+                        HasWriteTime = true, WriteTimeUtc = sourceTimes[i], ContentSha256 = copiedSha
                     });
                 }
-                if (isCancelled != null && isCancelled()) { res.Cancelled = true; return res; }
+                // An earlier file can change while a later one is being copied.
+                for (int i = 0; i < filePaths.Count; i++)
+                {
+                    if (isCancelled != null && isCancelled()) { res.Cancelled = true; return res; }
+                    var fi = new FileInfo(filePaths[i]);
+                    if (!fi.Exists || fi.Length != declaredSizes[i] || fi.LastWriteTimeUtc != sourceTimes[i])
+                    { res.Skipped = true; res.SkipReason = "source-changing"; return res; }
+                }
                 sw.Stop();
                 res.LockedCount = lockedCount; res.CopiedBytes = copiedLockedBytes; res.ElapsedMs = sw.ElapsedMilliseconds;
                 succeeded = res.Created = (res.FinalPaths.Count == filePaths.Count && lockedCount > 0);
@@ -810,11 +859,7 @@ namespace TableClipImg
                 if (hDrop == IntPtr.Zero) return 0;
                 paths = Win32Native.ReadDropFilesFromHGlobal(hDrop, MaxFilesPerBatch);
                 if (paths.Count == 0) return 0;
-                if (CF_PREFERRED_DROPEFFECT != 0 && NativeClipboard.IsClipboardFormatAvailable(CF_PREFERRED_DROPEFFECT))
-                {
-                    byte[] effB = Win32Native.TryReadClipboardHGlobalBytes(CF_PREFERRED_DROPEFFECT, 64);
-                    if (effB != null && effB.Length >= 4) preferredDropEffect = Win32Native.ReadUInt32LE(effB, 0);
-                }
+                if (!TryReadCopyEffect(out preferredDropEffect)) return 0;
             }
             catch { return 0; }
             finally { Win32Native.CloseClipboard(); }
@@ -854,7 +899,7 @@ namespace TableClipImg
                 {
                     for (int i = 0; i < localPathItems.Count; i++)
                     {
-                        string sha = TryComputeFileSha256Hex(localPathItems[i].FullPath);
+                        string sha = TryHashOriginal(items[i]);
                         items[i].ContentSha256 = sha;
                         localPathItems[i].ContentSha256 = sha;
                     }
@@ -869,12 +914,12 @@ namespace TableClipImg
                     {
                         for (int i = 0; i < localSnapshot.Count; i++)
                         {
-                            string sha = TryComputeFileSha256Hex(localSnapshot[i].FullPath);
+                            string sha = TryHashOriginal(items[i]);
                             if (string.IsNullOrEmpty(sha)) continue;
                             lock (EchoLock)
                             {
                                 localSnapshot[i].ContentSha256 = sha;
-                                BackfillHashLocked(localSnapshot[i].FullPath, sha);
+                                BackfillHashLocked(items[i], sha);
                             }
                         }
                     });
@@ -884,27 +929,33 @@ namespace TableClipImg
             return items.Count;
         }
 
-        private static void BackfillHashLocked(string fullPath, string sha)
+        private static string TryHashOriginal(FileFingerprintItem original)
         {
-            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(sha)) return;
-            for (int b = 0; b < RecentOutgoingFingerprints.Count; b++)
-                BackfillBatchHashLocked(RecentOutgoingFingerprints[b].SortedItems, fullPath, sha);
-            if (_activeOutgoingFingerprint != null)
-                BackfillBatchHashLocked(_activeOutgoingFingerprint.SortedItems, fullPath, sha);
-            if (_recentOutgoingLocalPaths != null && _recentOutgoingLocalPaths.SortedItems != null)
+            if (!original.HasSize || !original.HasWriteTime || string.IsNullOrEmpty(original.PendingHashSourcePath)) return null;
+            try
             {
-                for (int i = 0; i < _recentOutgoingLocalPaths.SortedItems.Count; i++)
-                    if (string.Equals(_recentOutgoingLocalPaths.SortedItems[i].FullPath, fullPath, StringComparison.OrdinalIgnoreCase))
-                        _recentOutgoingLocalPaths.SortedItems[i].ContentSha256 = sha;
+                var fi = new FileInfo(original.PendingHashSourcePath);
+                if (!fi.Exists || fi.Length != original.Size || fi.LastWriteTimeUtc != original.WriteTimeUtc) return null;
+                string digest = TryComputeFileSha256Hex(fi.FullName);
+                fi.Refresh();
+                return fi.Exists && fi.Length == original.Size && fi.LastWriteTimeUtc == original.WriteTimeUtc ? digest : null;
             }
+            catch { return null; }
         }
 
-        private static void BackfillBatchHashLocked(List<FileFingerprintItem> items, string fullPath, string sha)
+        private static void BackfillHashLocked(FileFingerprintItem original, string sha)
+        {
+            for (int b = 0; b < RecentOutgoingFingerprints.Count; b++)
+                BackfillBatchHashLocked(RecentOutgoingFingerprints[b].SortedItems, original, sha);
+            if (_activeOutgoingFingerprint != null)
+                BackfillBatchHashLocked(_activeOutgoingFingerprint.SortedItems, original, sha);
+        }
+
+        private static void BackfillBatchHashLocked(List<FileFingerprintItem> items, FileFingerprintItem original, string sha)
         {
             if (items == null) return;
             for (int i = 0; i < items.Count; i++)
-                if (string.IsNullOrEmpty(items[i].ContentSha256) &&
-                    string.Equals(items[i].PendingHashSourcePath, fullPath, StringComparison.OrdinalIgnoreCase))
+                if (items[i].HashOrigin == original && string.IsNullOrEmpty(items[i].ContentSha256))
                     items[i].ContentSha256 = sha;
         }
 
@@ -1258,39 +1309,25 @@ namespace TableClipImg
 
         private static void ResolvePendingOutgoingHashesIfNeeded()
         {
-            List<string> pendingPaths = null;
+            var pending = new HashSet<FileFingerprintItem>();
             lock (EchoLock)
             {
-                CollectPendingPathsLocked(RecentOutgoingFingerprints, ref pendingPaths);
-                if (_activeOutgoingFingerprint != null) CollectPendingBatchPathsLocked(_activeOutgoingFingerprint.SortedItems, ref pendingPaths);
+                foreach (var batch in RecentOutgoingFingerprints) CollectPendingHashesLocked(batch.SortedItems, pending);
+                if (_activeOutgoingFingerprint != null) CollectPendingHashesLocked(_activeOutgoingFingerprint.SortedItems, pending);
             }
-            if (pendingPaths == null) return;
-            for (int i = 0; i < pendingPaths.Count; i++)
+            foreach (var original in pending)
             {
-                string sha = TryComputeFileSha256Hex(pendingPaths[i]);
+                string sha = TryHashOriginal(original);
                 if (!string.IsNullOrEmpty(sha))
-                {
-                    lock (EchoLock) { BackfillHashLocked(pendingPaths[i], sha); }
-                }
+                    lock (EchoLock) { BackfillHashLocked(original, sha); }
             }
         }
 
-        private static void CollectPendingPathsLocked(List<FileBatchFingerprint> list, ref List<string> pending)
-        {
-            for (int i = 0; i < list.Count; i++) CollectPendingBatchPathsLocked(list[i].SortedItems, ref pending);
-        }
-
-        private static void CollectPendingBatchPathsLocked(List<FileFingerprintItem> items, ref List<string> pending)
+        private static void CollectPendingHashesLocked(List<FileFingerprintItem> items, HashSet<FileFingerprintItem> pending)
         {
             if (items == null) return;
-            for (int i = 0; i < items.Count; i++)
-            {
-                if (string.IsNullOrEmpty(items[i].ContentSha256) && !string.IsNullOrEmpty(items[i].PendingHashSourcePath))
-                {
-                    if (pending == null) pending = new List<string>(4);
-                    pending.Add(items[i].PendingHashSourcePath);
-                }
-            }
+            foreach (var item in items)
+                if (string.IsNullOrEmpty(item.ContentSha256) && item.HashOrigin != null) pending.Add(item.HashOrigin);
         }
 
         private static List<FileFingerprintItem> BuildFingerprintItems(
@@ -1410,7 +1447,8 @@ namespace TableClipImg
                 {
                     FileName = items[i].FileName ?? "", HasSize = items[i].HasSize, Size = items[i].Size,
                     HasWriteTime = items[i].HasWriteTime, WriteTimeUtc = items[i].WriteTimeUtc,
-                    ContentSha256 = items[i].ContentSha256, PendingHashSourcePath = items[i].PendingHashSourcePath
+                    ContentSha256 = items[i].ContentSha256, PendingHashSourcePath = items[i].PendingHashSourcePath,
+                    HashOrigin = string.IsNullOrEmpty(items[i].PendingHashSourcePath) ? null : (items[i].HashOrigin ?? items[i])
                 });
             copy.Sort(CompareFingerprintItems);
             return copy;
@@ -2040,13 +2078,7 @@ namespace TableClipImg
             fileWritten = 0; sha256Hex = null; hitCancel = false; hitLimit = false;
             IntPtr vtable = Marshal.ReadIntPtr(pStream);
             var streamRead = (Win32Native.StreamReadDelegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size), typeof(Win32Native.StreamReadDelegate));
-            // The provider can leave IStream positioned after its last write. Start
-            // every file (including verification reads) at offset zero when supported.
-            var seek = (Win32Native.StreamSeekDelegate)Marshal.GetDelegateForFunctionPointer(
-                Marshal.ReadIntPtr(vtable, 5 * IntPtr.Size), typeof(Win32Native.StreamSeekDelegate));
-            ulong position;
-            int seekHr = seek(pStream, 0L, 0, out position);
-            if (seekHr >= 0 && position != 0) return "istream-rewind-failed";
+            if (!Win32Native.RewindClipboardStream(pStream, vtable)) return "istream-rewind-failed";
             // Sequential providers may reject Seek. Keep the full length/EOF checks below.
             using (var sha = SHA256.Create())
             using (Stream fs = destPath == null ? Stream.Null : new FileStream(destPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamChunkBytes))

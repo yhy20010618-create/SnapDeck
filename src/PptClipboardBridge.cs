@@ -437,6 +437,7 @@ namespace TableClipImg
         private static byte[] ReadAllFromComStream(IntPtr pStream, long expectedSize, Action onProgress)
         {
             IntPtr vtable = Marshal.ReadIntPtr(pStream);
+            if (!Win32Native.RewindClipboardStream(pStream, vtable)) throw new IOException("istream-rewind-failed");
             var streamRead = (Win32Native.StreamReadDelegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size), typeof(Win32Native.StreamReadDelegate));
             IntPtr unmanagedChunk = Marshal.AllocHGlobal(StreamReadChunkBytes);
             try

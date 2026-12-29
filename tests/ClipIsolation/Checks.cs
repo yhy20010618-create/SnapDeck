@@ -1808,6 +1808,23 @@ namespace TableClipImg
                 Check(!suppress(new[]{hashes[0],new string('c',64)},27), "changed second file swallowed");
                 Check(!suppress(hashes,61), "duplicate extended the echo window");
             });
+            foreach (bool replaced in new[] { false, true })
+                Test("deferred outgoing digest follows original version, replaced=" + replaced, delegate {
+                    string path=Path.Combine(root,"reused.bin");
+                    File.WriteAllBytes(path,new byte[]{1,2,3,4});
+                    var item=new FileFingerprintItem { FileName="reused.bin", HasSize=true, Size=4,
+                        HasWriteTime=true, WriteTimeUtc=File.GetLastWriteTimeUtc(path), PendingHashSourcePath=path };
+                    F.RecordLocalOutgoingFiles(new[]{item});
+                    if (replaced)
+                    {
+                        File.WriteAllBytes(path,new byte[]{5,6,7,8});
+                        File.SetLastWriteTimeUtc(path,item.WriteTimeUtc.AddSeconds(5));
+                    }
+                    string reason;
+                    bool echo=F.ShouldSuppressEchoWithContentHashes(new[]{Desc("reused.bin",4)},new long[]{4},
+                        new[]{F.TryComputeFileSha256Hex(path)},out reason,null,false,true);
+                    Check(echo!=replaced,"hash from another version treated as original");
+                });
             Test("guest outgoing timestamp drift needs verified digest, not just size", delegate {
                 DateTime now = DateTime.UtcNow; string reason;
                 var d = Desc("out.bin",4);
@@ -1962,6 +1979,20 @@ namespace TableClipImg
             });
             foreach (int offset in new[] { 87822, 100, -1 })
             {
+                Test("PPT stream starts at " + offset + " (-1 is sequential)", delegate {
+                    byte[] data = new byte[87822];
+                    new Random(3321).NextBytes(data);
+                    var stream = new MockStreamingSource(data,0,4096,null);
+                    if (offset >= 0) stream.Seek(offset,0,IntPtr.Zero);
+                    else stream.Sequential = true;
+                    IntPtr ptr = Marshal.GetComInterfaceForObject(stream,typeof(System.Runtime.InteropServices.ComTypes.IStream));
+                    try {
+                        byte[] read = (byte[])typeof(P).GetMethod("ReadAllFromComStream",Private)
+                            .Invoke(null,new object[] {ptr,(long)data.Length,null});
+                        Check(read.SequenceEqual(data),"missing PPT bytes");
+                    }
+                    finally { Marshal.Release(ptr); }
+                });
                 Test("virtual attachment starts at " + offset + " (-1 is sequential)", delegate {
                     byte[] bytes = new byte[87822];
                     new Random(3320).NextBytes(bytes);
@@ -2004,6 +2035,43 @@ namespace TableClipImg
                     Check(!F.CreateShadowCopiesForLockedFiles(new[]{text,item},0,null,work,true).Created,"partial publish: "+item);
                 Check(!F.CreateShadowCopiesForLockedFiles(new[]{text},F.DROPEFFECT_MOVE,null,work,true).Created &&
                     F.CreateShadowCopiesForLockedFiles(new[]{text},0,()=>true,work,true).Cancelled && !Directory.Exists(work), "cut/cancelled copy");
+            });
+            Test("a broken middle HDROP entry must not publish a partial selection",delegate {
+                W.SetBytesToClipboard(N.CF_HDROP,F.BuildMultiDropFilesPayload(new[]{"one",new string('x',4097),"three"}));
+                Check(W.ReadDropFilesFromHGlobal(W.GetClipboardData(N.CF_HDROP)).Count==0,"selection silently shortened");
+            });
+            foreach (uint effect in new uint[]{2,4,8})
+            {
+                Test("local copy rejects unreadable move or unsupported effect " + effect,delegate {
+                    string path=Path.Combine(root,"effect.txt");
+                    File.WriteAllText(path,"effect");
+                    W.SetBytesToClipboard(N.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                    W.SetBytesToClipboard(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(effect));
+                    if (effect==2) W.ReadFailure=F.CF_PREFERRED_DROPEFFECT;
+                    List<string> paths; uint actual;
+                    F.RecordLocalOutgoingClipboardFiles(Window,out paths,out actual);
+                    Check(paths==null || (actual & F.DROPEFFECT_MOVE)!=0,"unsafe shadow enabled");
+                });
+            }
+            Test("WeChat batch detects change to first document while reading second",delegate {
+                string work=Path.Combine(root,"batch-change"), first=Path.Combine(root,"one.docx"), last=Path.Combine(root,"two.docx");
+                File.WriteAllText(first,"old");
+                File.WriteAllText(last,"last");
+                bool changed=false;
+                var result=F.CreateShadowCopiesForLockedFiles(new[]{first,last},0,delegate {
+                    if (!changed && Directory.Exists(work) && Directory.GetFiles(work,"two.docx",SearchOption.AllDirectories).Length!=0)
+                    {
+                        File.WriteAllText(first,"replacement");
+                        changed=true;
+                    }
+                    return false;
+                },work,true);
+                Check(changed && !result.Created && result.SkipReason=="source-changing" &&
+                    Directory.GetDirectories(work).Length==0,"mixed versions delivered");
+            });
+            Test("long Unicode attachment names never split a surrogate pair",delegate {
+                string name=F.SanitizeFileName(new string('a',154)+"📄资料.docx");
+                Check(name.EndsWith(".docx") && Encoding.Unicode.GetString(Encoding.Unicode.GetBytes(name))==name,"broken Unicode name");
             });
             Test("shadow cut bypass and cancellation cleans partial batch",delegate {
                 F.SetCloudPcTransferSessionOverrideForTest(true);

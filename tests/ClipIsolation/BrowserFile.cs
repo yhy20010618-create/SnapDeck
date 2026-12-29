@@ -34,7 +34,8 @@ internal static class BrowserFile
         Require(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted", "Requires a disposable GitHub runner");
         bool stream = args[0] == "stream";
-        string path = Path.GetFullPath(args[1]);
+        string[] paths = args.Skip(1).Select(Path.GetFullPath).ToArray();
+        string path = paths[0];
         var bytes = File.ReadAllBytes(path);
         using (var source = new ClipboardListenerWindow())
         using (var output = new ClipboardListenerWindow())
@@ -56,7 +57,7 @@ internal static class BrowserFile
                     Set(PptClipboardBridge.CF_FILEDESCRIPTORW, RemoteFilePasteBridge.BuildFileGroupDescriptorW(new[] { d }));
                     Set(PptClipboardBridge.CF_FILECONTENTS, bytes);
                 }
-                else Set(NativeClipboard.CF_HDROP, RemoteFilePasteBridge.BuildMultiDropFilesPayload(new[] { path }));
+                else Set(NativeClipboard.CF_HDROP, RemoteFilePasteBridge.BuildMultiDropFilesPayload(paths));
                 Set(RemoteFilePasteBridge.CF_PREFERRED_DROPEFFECT, BitConverter.GetBytes(1u));
                 Set(NativeClipboard.CF_UNICODETEXT, System.Text.Encoding.Unicode.GetBytes("chat metadata\0"));
             }
@@ -84,10 +85,11 @@ internal static class BrowserFile
             }
             uint? effect;
             var list = RemoteFilePasteBridge.ReadDropFilesFromClipboard(output.Handle, out effect);
-            Require(effect == 1 && list.Count == 1 && list[0] != path && Path.GetFileName(path) == Path.GetFileName(list[0]) &&
-                File.ReadAllBytes(list[0]).SequenceEqual(bytes), "HDROP content or copy effect");
-            Require(!Clipboard.ContainsText() && Clipboard.GetFileDropList()[0] == list[0], "consumer format");
-            Console.WriteLine("PASS Windows file drop " + args[0] + " bytes=" + bytes.Length);
+            Require(effect == 1 && list.Count == paths.Length && list.Distinct().Count() == paths.Length, "HDROP list or copy effect");
+            for (int i = 0; i < paths.Length; i++)
+                Require(list[i] != paths[i] && File.ReadAllBytes(list[i]).SequenceEqual(File.ReadAllBytes(paths[i])), "HDROP content");
+            Require(!Clipboard.ContainsText() && Clipboard.GetFileDropList().Cast<string>().SequenceEqual(list), "consumer format");
+            Console.WriteLine("PASS Windows file drop " + args[0] + " files=" + paths.Length);
         }
         return 0;
     }

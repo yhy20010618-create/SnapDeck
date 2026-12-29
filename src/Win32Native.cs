@@ -61,6 +61,16 @@ namespace TableClipImg
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         public delegate int StreamSeekDelegate(IntPtr thisPtr, long offset, uint origin, out ulong newPosition);
 
+        // OLE can hand out the stream at the end of the provider's last write.
+        // Sequential providers can reject Seek and must still be read normally.
+        internal static bool RewindClipboardStream(IntPtr stream, IntPtr vtable)
+        {
+            var seek = (StreamSeekDelegate)Marshal.GetDelegateForFunctionPointer(
+                Marshal.ReadIntPtr(vtable, 5 * IntPtr.Size), typeof(StreamSeekDelegate));
+            ulong position;
+            return seek(stream, 0L, 0, out position) < 0 || position == 0;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         public struct BITMAPINFOHEADER
         {
@@ -296,9 +306,10 @@ namespace TableClipImg
             for (uint i = 0; i < count; i++)
             {
                 uint len = DragQueryFile(hDrop, i, null, 0);
-                if (len == 0 || len > 4096) continue;
+                if (len == 0 || len > 4096) return new List<string>();
                 StringBuilder sb = new StringBuilder((int)len + 2);
-                DragQueryFile(hDrop, i, sb, (uint)sb.Capacity);
+                if (DragQueryFile(hDrop, i, sb, (uint)sb.Capacity) != len || sb.Length != len)
+                    return new List<string>();
                 paths.Add(sb.ToString());
             }
             return paths;

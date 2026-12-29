@@ -30,14 +30,27 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         page.locator("div").click()
         path = Path(temp) / "测试附件 (3).docx"
         payload = bytes((i * 31) % 256 for i in range(87822))
-        path.write_bytes(payload)
-        for i, mode in enumerate(("paths", "stream", "paths"), 1):
-            subprocess.run([probe, mode, path], check=True, timeout=20)
+        changed = payload[:-1] + bytes([payload[-1] ^ 1])
+        other = Path(temp) / "second" / path.name
+        other.parent.mkdir()
+        other.write_bytes(b"second document")
+        empty = Path(temp) / "空白.txt"
+        empty.write_bytes(b"")
+        sequence = [("paths", payload), ("stream", payload), ("paths", payload),
+                    ("paths", changed), ("stream", payload), ("multi", changed)]
+        for i, (mode, content) in enumerate(sequence, 1):
+            path.write_bytes(content)
+            paths = [path]
+            names = [path.name]
+            if mode == "multi":
+                paths.extend([other, empty])
+                names.extend([f"{other.stem}_2{other.suffix}", empty.name])
+            subprocess.run([probe, mode, *paths], check=True, timeout=20)
             page.keyboard.press("Control+v")
             page.wait_for_function("n => window.files.length >= n", arg=i, timeout=8000)
             files = page.evaluate("() => window.files.at(-1)")
-            assert len(files) == 1 and files[0]["name"] == path.name
-            assert bytes(files[0]["data"]) == payload
-            print(f"PASS Chrome paste {i} ({mode}): one file, name and {len(payload)} bytes match")
+            assert [f["name"] for f in files] == names, [f["name"] for f in files]
+            assert [bytes(f["data"]) for f in files] == [p.read_bytes() for p in paths]
+            print(f"PASS Chrome paste {i} ({mode}): {len(paths)} file(s), names and bytes match")
     finally:
         browser.close()

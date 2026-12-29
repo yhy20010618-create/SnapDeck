@@ -100,6 +100,7 @@ def isolate(name, s):
     if name == 'RemotePasteInput':
         # Keep gesture validation and callbacks, without registering OS hooks.
         s = body(s, 'private void ArmGesture(', 'BeginGesture(seq, target, popup);')
+        s = s.replace('messageTime ?? GetMessageTime()', 'messageTime ?? 15')
     if name == 'HotkeyManager':
         s = s.replace('NativeClipboard.GetCurrentForegroundProcessName()', 'ResidentFakes.Foreground')
     if name in ('TrayAppContext', 'OcrOverlayForm', 'PinWindowForm', 'PinManager', 'SettingsForm'):

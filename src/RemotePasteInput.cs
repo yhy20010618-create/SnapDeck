@@ -108,8 +108,8 @@ namespace TableClipImg
             Action file = _filePaste;
             Cancel();
             if (!_guard.IsPasteChord(key)) return;
-            if (file != null) { file(); return; }
             _observedChordTime = time;
+            if (file != null) { file(); return; }
             _projection.HandleRemoteCommand(_seq, _target, ProjectionTrigger.PasteKeyIntent);
         }
 
