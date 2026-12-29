@@ -69,7 +69,19 @@ internal static class BrowserFile
                 Application.DoEvents();
                 Thread.Sleep(2);
             }
-            Require((IntPtr)Native("GetClipboardOwner") == output.Handle, "normalization did not publish");
+            if ((IntPtr)Native("GetClipboardOwner") != output.Handle)
+            {
+                Console.WriteLine("Source seq={0} current={1} owner={2} source={3}", seq,
+                    NativeClipboard.GetClipboardSequenceNumber(), Native("GetClipboardOwner"), source.Handle);
+                if (stream)
+                {
+                    var read = RemoteFilePasteBridge.DispatchRemoteVirtualFileStaAsync(allowNormalFileMaterialization:true);
+                    while (!read.IsCompleted && sw.ElapsedMilliseconds < 12000) { Application.DoEvents(); Thread.Sleep(2); }
+                    if (read.IsCompleted) Console.WriteLine("OLE result={0} error={1} skip={2}", read.Result.Kind, read.Result.Error,
+                        read.Result.FileResult == null ? "" : read.Result.FileResult.SkipReason);
+                }
+                throw new InvalidOperationException("normalization did not publish");
+            }
             uint? effect;
             var list = RemoteFilePasteBridge.ReadDropFilesFromClipboard(output.Handle, out effect);
             Require(effect == 1 && list.Count == 1 && list[0] != path && Path.GetFileName(path) == Path.GetFileName(list[0]) &&
