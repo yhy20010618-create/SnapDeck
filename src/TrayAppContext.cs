@@ -1222,6 +1222,8 @@ namespace TableClipImg
         private int _remoteImagePrefetchInFlight;
         private bool _remoteImagePrefetchReschedulePending;
         private uint _readingFileSeq, _earlyFilePasteSeq, _guestWriteRetrySeq;
+        private uint _weChatCopySeq;
+        private IntPtr _weChatOwner;
         private ForegroundWindowInfo _earlyFilePasteTarget;
         private IntPtr _virtualFileOwner, _earlyFilePasteOwner;
         private uint _lastScheduledFileSeq;
@@ -2135,6 +2137,8 @@ namespace TableClipImg
                     TryCommitOrAcceleratePasteChord();
                     NotifyPendingFilePaste();
                 }
+                if (kind == PasteIntentKind.ModifierDown && WaitingForFilePaste)
+                    ArmRepeatedFilePaste(IntPtr.Zero);
             }
 
             // Ignore unrelated keystrokes while there is no table or pending prefetch.
@@ -2160,8 +2164,30 @@ namespace TableClipImg
                 _remotePasteInput.Arm(IntPtr.Zero);
         }
 
+        private bool WaitingForFilePaste
+        {
+            get { return _stagedFileDispatch != null && _stagedFileDispatch.FileResult != null &&
+                _stagedFileDispatch.FileResult.AwaitPaste; }
+        }
+
+        private void ArmRepeatedFilePaste(IntPtr popup)
+        {
+            if (_remotePasteInput == null || !IsStagedCacheValidFor(NativeClipboard.GetClipboardSequenceNumber(), Win32Native.GetClipboardOwner())) return;
+            ForegroundWindowInfo target = NativeClipboard.GetCurrentForegroundWindowInfo();
+            if (target.Hwnd == IntPtr.Zero || NativeClipboard.IsTransientOverlayOrSelfProcess(target.ProcessName) ||
+                (_stagedFileIsHost && !RemoteFilePasteBridge.ShouldMaterializeRemoteFilesForLocalTarget(target.ProcessName))) return;
+            uint seq = _stagedFileSeq;
+            _remotePasteInput.ArmFile(seq, target, popup, delegate {
+                var live = NativeClipboard.GetCurrentForegroundWindowInfo();
+                if (WaitingForFilePaste && live.Hwnd == target.Hwnd && live.ProcessId == target.ProcessId &&
+                    seq == _stagedFileSeq && NativeClipboard.GetClipboardSequenceNumber() == seq)
+                    TryCommitOrAcceleratePasteChord();
+            });
+        }
+
         private void OnMenuPopupStarted(IntPtr popup)
         {
+            if (WaitingForFilePaste && popup != IntPtr.Zero) { ArmRepeatedFilePaste(popup); return; }
             if (!_settings.Enabled || !_settings.ChatPureImageLock || _isProcessing) return;
             _projection.HandleContextMenuPopup();
             if (popup != IntPtr.Zero && _projection.IsRemoteTable) _remotePasteInput.Arm(popup);
@@ -2232,6 +2258,7 @@ namespace TableClipImg
             if (_isWritingOwnClipboard) return;
             uint seq = NativeClipboard.GetClipboardSequenceNumber();
             if (seq == _lastOwnSequence) return;
+            if (seq != 0 && seq == _weChatCopySeq && Win32Native.GetClipboardOwner() == _weChatOwner) return;
             // Multiple queued updates can observe one clipboard version. Keep the probe,
             // foreground dwell, STA read or pending write and its original completion.
             if (seq != 0 && _settings.Enabled && _settings.PptBridgeEnabled &&
@@ -2291,6 +2318,18 @@ namespace TableClipImg
                     else if (ageMs > PptGhostImageHealWindowMs || !PptClipboardBridge.IsFlatImageOnlyGhostClipboard()) _lastUnpackedPptPacket = null;
                 }
 
+                if (RemoteFilePasteBridge.IsWeChatFileOwner(ownerNow) && (incomingFile ||
+                    (NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP) &&
+                     !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_TCI_PPT_PACKED))))
+                {
+                    // A local chat copy can expose both real paths and unrelated private
+                    // formats. Prefer its files and prepare them before switching to the viewer.
+                    CancelPendingRemoteImagePrefetch();
+                    CancelPendingRemoteVirtualFileDispatch();
+                    _debounceTimer.Stop(); _hasCapturedSource = false;
+                    StartWeChatFileCopyAsync(seq, incomingFile);
+                    return;
+                }
                 if (incomingFile)
                 {
                     CancelPendingRemoteImagePrefetch();
@@ -2414,6 +2453,146 @@ namespace TableClipImg
         }
 
         private void CancelPendingLockedFileShadow() { Interlocked.Increment(ref _lockedShadowGen); }
+
+        private async void StartWeChatFileCopyAsync(uint seq, bool virtualOnly)
+        {
+            long gen = Interlocked.Increment(ref _lockedShadowGen);
+            IntPtr owner = Win32Native.GetClipboardOwner();
+            if (seq == 0 || owner == IntPtr.Zero || NativeClipboard.GetClipboardSequenceNumber() != seq) return;
+            _weChatCopySeq = _readingFileSeq = seq;
+            _weChatOwner = owner;
+            _virtualFileOwner = owner;
+            uint expected = seq;
+            string batch = null;
+            bool delivered = false;
+            Func<bool> stale = delegate {
+                return gen != Interlocked.Read(ref _lockedShadowGen) ||
+                    NativeClipboard.GetClipboardSequenceNumber() != expected || Win32Native.GetClipboardOwner() != owner;
+            };
+            Func<bool> current = delegate {
+                return !stale() && !_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled;
+            };
+            try
+            {
+                List<string> paths = null;
+                List<string> placeholders = null;
+                List<FileFingerprintItem> outgoing = null;
+                string warning = null;
+                long bytes = 0;
+                for (int attempt = 0; attempt < 4 && current(); attempt++)
+                {
+                    if (attempt != 0) await Task.Delay(45 * attempt);
+                    if (!current()) return;
+                    List<string> source;
+                    if (!RemoteFilePasteBridge.TryReadWeChatCopy(seq, owner, virtualOnly, out source)) continue;
+                    if (virtualOnly)
+                    {
+                        var dispatch = await RemoteFilePasteBridge.DispatchRemoteVirtualFileStaAsync(
+                            false, delegate { return gen != Interlocked.Read(ref _lockedShadowGen) ||
+                                Win32Native.GetClipboardOwner() != owner; }, null,
+                            RemoteFilePasteBridge.DefaultBatchTotalTimeoutMs, RemoteFilePasteBridge.DefaultChunkStallTimeoutMs,
+                            null, true, true, false, false, null, seq);
+                        var files = dispatch.FileResult;
+                        if (dispatch.Kind != RemoteVirtualFileKind.MaterializedFiles || files == null || !files.Handled)
+                        {
+                            if (files != null) files.Discard();
+                            string notice = FormatFileLengthRejectNotice(dispatch.Error);
+                            if (current() && !string.IsNullOrEmpty(notice)) AppleHudToast.ShowNear(notice, Cursor.Position);
+                            AppLogger.Log("WECHAT-FILE unavailable: " + dispatch.Kind);
+                            return;
+                        }
+                        batch = files.BatchDir;
+                        if (files.UsedDeclaredLength) warning = FormatFileReadyNotice(files, false);
+                        if (dispatch.DelayedRenderSeqFollowed) expected = dispatch.ObservedSequenceAfterRead;
+                        paths = files.LocalFilePaths;
+                        if (placeholders != null)
+                        {
+                            if (paths.Count != placeholders.Count) return;
+                            for (int i = 0; i < paths.Count; i++)
+                                if (!string.Equals(Path.GetFileName(paths[i]), Path.GetFileName(placeholders[i]), StringComparison.OrdinalIgnoreCase))
+                                    return;
+                        }
+                        bytes = files.TotalBytes;
+                        outgoing = new List<FileFingerprintItem>();
+                        for (int i = 0; i < paths.Count; i++)
+                            outgoing.Add(new FileFingerprintItem { FileName = Path.GetFileName(paths[i]), HasSize = true,
+                                Size = files.ActualFileSizes[i], ContentSha256 = files.ActualFileSha256s[i] });
+                    }
+                    else
+                    {
+                        if ((NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_DIB) ||
+                             NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_PNG)) &&
+                            source.TrueForAll(RemoteFilePasteBridge.IsImageFile)) return;
+                        var copy = await Task.Run(delegate {
+                            return RemoteFilePasteBridge.CreateShadowCopiesForLockedFiles(source,
+                                RemoteFilePasteBridge.DROPEFFECT_COPY, stale, null, true);
+                        });
+                        if (!copy.Created)
+                        {
+                            if (attempt == 2 && (copy.SkipReason == "empty-document" || copy.SkipReason == "file-missing") &&
+                                NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILEDESCRIPTORW) &&
+                                NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILECONTENTS))
+                            {
+                                // Some senders advertise an empty path placeholder alongside a real stream.
+                                placeholders = source;
+                                virtualOnly = true;
+                                continue;
+                            }
+                            if (copy.SkipReason == "empty-document" && attempt == 3 && current())
+                                AppleHudToast.ShowNear(FormatFileLengthRejectNotice(copy.SkipReason), Cursor.Position);
+                            if (copy.SkipReason == "empty-document" || copy.SkipReason == "file-missing" ||
+                                copy.SkipReason == "source-changing" || copy.Error != null) continue;
+                            return;
+                        }
+                        batch = copy.BatchDir;
+                        paths = copy.FinalPaths;
+                        bytes = copy.CopiedBytes;
+                        outgoing = copy.OutgoingFingerprints;
+                    }
+                    break;
+                }
+                if (paths == null || paths.Count == 0)
+                {
+                    if (current()) AppLogger.Log("WECHAT-FILE unavailable: source or drop effect");
+                    return;
+                }
+                for (int attempt = 0; attempt < 5 && current(); attempt++)
+                {
+                    if (attempt != 0) await Task.Delay(attempt * 40);
+                    if (!current()) return;
+                    uint written;
+                    ClipboardWriteStatus status;
+                    _isWritingOwnClipboard = true;
+                    try
+                    {
+                        status = RemoteFilePasteBridge.WriteDropFilesToClipboardWithStatus(_listener.Handle, paths, expected, out written, current);
+                        if (status == ClipboardWriteStatus.Success)
+                        {
+                            delivered = true;
+                            _lastOwnSequence = _lastProcessedSequence = written;
+                            RemoteFilePasteBridge.RecordLocalOutgoingFiles(outgoing);
+                            if (warning != null && NativeClipboard.GetOwnedSequence(_listener.Handle) == written)
+                                AppleHudToast.ShowNear(warning, Cursor.Position);
+                            AppLogger.Log(string.Format("OK [WECHAT-FILE] virtual={0} files={1} bytes={2}", virtualOnly, paths.Count, bytes));
+                            RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
+                        }
+                    }
+                    finally { _isWritingOwnClipboard = false; }
+                    if (status != ClipboardWriteStatus.ClipboardBusy) break;
+                }
+                if (!delivered && current()) AppLogger.Log("WECHAT-FILE unavailable: clipboard write");
+            }
+            catch (Exception ex) { AppLogger.Log("WECHAT-FILE interrupted: " + ex.GetType().Name); }
+            finally
+            {
+                if (!delivered && batch != null) RemoteFilePasteBridge.SafeDeleteDirectory(batch);
+                if (_weChatCopySeq == seq)
+                {
+                    _weChatCopySeq = 0;
+                    if (_readingFileSeq == seq) _readingFileSeq = 0;
+                }
+            }
+        }
 
         private async void StartLockedFileShadowCheckAsync(uint triggerSeq, List<string> paths, uint preferredDropEffect)
         {
@@ -2637,12 +2816,24 @@ namespace TableClipImg
             _stagedFileArrivalUtc = arrivalUtc;
             _stagedFileSw = sw;
             _stagedFileUtcTicks = DateTime.UtcNow.Ticks;
+            if (WaitingForFilePaste && _fgWatcher != null) _fgWatcher.SetMenuPopupWatchEnabled(true);
             ArmStagedTtlTimer();
+        }
+
+        private void EndRepeatedFileWatch()
+        {
+            if (!WaitingForFilePaste) return;
+            if (_remotePasteInput != null) _remotePasteInput.Cancel();
+            if (_fgWatcher != null && !HasProjectableTable) _fgWatcher.SetMenuPopupWatchEnabled(false);
         }
 
         private void DiscardStagedOnly()
         {
             CancelStagedTtlTimer();
+            // An expired repeat is still a pasteable source. Let the next gesture
+            // read it again, subject to the normal sequence and owner checks.
+            if (WaitingForFilePaste && _lastScheduledFileSeq == _stagedFileSeq) _lastScheduledFileSeq = 0;
+            EndRepeatedFileWatch();
             _stagedPendingDwellGen = 0;
             RemoteVirtualFileDispatchResult staged = _stagedFileDispatch;
             _stagedFileDispatch = null;
@@ -2672,6 +2863,7 @@ namespace TableClipImg
         private RemoteVirtualFileDispatchResult ClaimStagedDispatch(out DateTime arrivalUtc, out Stopwatch sw)
         {
             CancelStagedTtlTimer();
+            EndRepeatedFileWatch();
             RemoteVirtualFileDispatchResult staged = _stagedFileDispatch;
             arrivalUtc = _stagedFileArrivalUtc;
             sw = _stagedFileSw ?? Stopwatch.StartNew();
@@ -3131,7 +3323,8 @@ namespace TableClipImg
 
             if (isGuest)
             {
-                if (RemoteFilePasteBridge.IsLocalHostFileManagerProcess(fg.ProcessName))
+                if (RemoteFilePasteBridge.IsLocalHostFileManagerProcess(fg.ProcessName) &&
+                    !(WaitingForFilePaste && !_stagedFileIsHost && IsStagedCacheValidFor(seq, owner)))
                 {
                     RevokeGuestEarlyAuthorizationOnNonTarget();
                     return false;
@@ -3358,6 +3551,8 @@ namespace TableClipImg
         internal static string FormatFileLengthRejectNotice(string err)
         {
             if (string.IsNullOrEmpty(err)) return null;
+            if (err == "empty-document")
+                return "收到的文档为 0 字节，请确认源文件已下载完成后重新复制";
             if (err == "hglobal-length-unconfirmed")
                 return "跨机文件长度无法确认（内存块含额外数据），已保留原剪贴板内容；请另存后拖入或打包 ZIP 再复制";
             if (err == "hglobal-invalid-7z-header")
@@ -3681,14 +3876,31 @@ namespace TableClipImg
             {
                 RemoteFileMaterializeResult fileRes = dispatch.FileResult;
                 IntPtr sourceOwner = Win32Native.GetClipboardOwner();
+                if (fileRes.AwaitPaste && !earlyAuthorized && !IsOriginalFilePasteTarget(effectiveSeq))
+                {
+                    if (isHostOnDemand) _hostFileCoordinator.Reset();
+                    if (!_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled &&
+                        gen == Interlocked.Read(ref _remoteVirtualFileGen) && NativeClipboard.GetClipboardSequenceNumber() == effectiveSeq &&
+                        sourceOwner == _virtualFileOwner && PptClipboardBridge.HasIncomingRemoteVirtualFile())
+                        StageDispatchResult(dispatch, effectiveSeq, sourceOwner, !isGuest, arrivalUtc, sw);
+                    else fileRes.Discard();
+                    return;
+                }
+                ForegroundWindowInfo repeatTarget = fileRes.AwaitPaste ? NativeClipboard.GetCurrentForegroundWindowInfo() : default(ForegroundWindowInfo);
                 // A consumer may open HDROP long after publication. Keep the verified
                 // incoming bytes for both first delivery and retries, release user files now.
                 fileRes.UseIncomingSnapshot();
                 Func<bool> preWriteGuard = delegate
                 {
+                    if (fileRes.AwaitPaste)
+                    {
+                        var live = NativeClipboard.GetCurrentForegroundWindowInfo();
+                        if (live.Hwnd == IntPtr.Zero || live.Hwnd != repeatTarget.Hwnd || live.ProcessId != repeatTarget.ProcessId ||
+                            Win32Native.GetClipboardOwner() != sourceOwner || !PptClipboardBridge.HasIncomingRemoteVirtualFile()) return false;
+                    }
                     return !_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled &&
                         gen == Interlocked.Read(ref _remoteVirtualFileGen) &&
-                        (isGuest ? (!earlyAuthorized || IsGuestEarlyPasteAllowedTarget())
+                        (isGuest ? (!earlyAuthorized || fileRes.AwaitPaste || IsGuestEarlyPasteAllowedTarget())
                                  : _hostFileCoordinator.ValidatePreWriteTarget(effectiveSeq));
                 };
 
@@ -3722,7 +3934,8 @@ namespace TableClipImg
                     bool early = IsOriginalFilePasteTarget(effectiveSeq);
                     _earlyFilePasteSeq = 0;
                     string notice = FormatFileReadyNotice(fileRes, early);
-                    AppleHudToast.ShowNear(notice, Cursor.Position);
+                    if (!fileRes.AwaitPaste || early || fileRes.UsedDeclaredLength)
+                        AppleHudToast.ShowNear(notice, Cursor.Position);
                     string tag = isGuest ? "" : "-HOST-ONDEMAND";
                     AppLogger.Log(string.Format("OK [FILE-BRIDGE{0}] files={1} bytes={2} {3}ms first={4}",
                         tag, fileRes.LocalFilePaths.Count, fileRes.TotalBytes, fileRes.ElapsedMs, Path.GetFileName(fileRes.LocalFilePaths[0])) +
@@ -3747,6 +3960,16 @@ namespace TableClipImg
 
                 Action onWriteAborted = delegate
                 {
+                    if (fileRes.AwaitPaste && refusedSequence == 0 && !_timersDisposed &&
+                        gen == Interlocked.Read(ref _remoteVirtualFileGen) &&
+                        NativeClipboard.GetClipboardSequenceNumber() == effectiveSeq &&
+                        Win32Native.GetClipboardOwner() == sourceOwner && PptClipboardBridge.HasIncomingRemoteVirtualFile() &&
+                        _settings.Enabled && _settings.PptBridgeEnabled)
+                    {
+                        _earlyFilePasteSeq = 0;
+                        StageDispatchResult(dispatch, effectiveSeq, sourceOwner, !isGuest, arrivalUtc, sw);
+                        return;
+                    }
                     if (refusedSequence == 0 && !isGuest &&
                         !_timersDisposed && _settings != null && _settings.Enabled && _settings.PptBridgeEnabled &&
                         NativeClipboard.GetClipboardSequenceNumber() == effectiveSeq &&
@@ -3794,7 +4017,7 @@ namespace TableClipImg
                     if (isGuest)
                     {
                         AppLogger.Log(string.Format("FILE-BRIDGE clipboard busy on guest (seq={0}), scheduling bounded retry", effectiveSeq));
-                        ScheduleGuestFileWriteRetry(effectiveSeq, gen, tryWriteOnce, onWriteSucceeded, onWriteAborted, earlyAuthorized, onEarlyRevokePreserve);
+                        ScheduleGuestFileWriteRetry(effectiveSeq, gen, tryWriteOnce, onWriteSucceeded, onWriteAborted, earlyAuthorized && !fileRes.AwaitPaste, onEarlyRevokePreserve);
                         return;
                     }
                 }
@@ -3822,7 +4045,7 @@ namespace TableClipImg
             if (dispatch.Kind == RemoteVirtualFileKind.Failed)
             {
                 string err = dispatch.Error ?? "";
-                bool deterministicLengthReject = err == "hglobal-length-unconfirmed" ||
+                bool deterministicLengthReject = err == "empty-document" || err == "hglobal-length-unconfirmed" ||
                     err == "hglobal-invalid-7z-header" ||
                     err == "hglobal-ambiguous-zip-end" ||
                     err.IndexOf(":zip-end", StringComparison.Ordinal) >= 0 ||

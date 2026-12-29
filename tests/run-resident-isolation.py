@@ -97,6 +97,9 @@ def isolate(name, s):
         s = s.replace('NativeClipboard.GetCurrentForegroundProcessName()', 'ResidentFakes.Foreground')
         # Never create the actual tray or its listeners.
         s = body(s, 'public TrayAppContext(', 'throw new InvalidOperationException("no tray");')
+    if name == 'RemotePasteInput':
+        # Keep gesture validation and callbacks, without registering OS hooks.
+        s = body(s, 'private void ArmGesture(', 'BeginGesture(seq, target, popup);')
     if name == 'HotkeyManager':
         s = s.replace('NativeClipboard.GetCurrentForegroundProcessName()', 'ResidentFakes.Foreground')
     if name in ('TrayAppContext', 'OcrOverlayForm', 'PinWindowForm', 'PinManager', 'SettingsForm'):

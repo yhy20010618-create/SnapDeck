@@ -10,7 +10,7 @@ using Rect = System.Windows.Rect;
 namespace TableClipImg
 {
     // Raw Input is passive: the receiving application can read the clipboard before WM_INPUT is dispatched.
-    // For a remote table only, observe the next key after Ctrl/Shift or the click inside an open popup
+    // For a remote table or a verified repeat file, observe the next key after Ctrl/Shift or the click inside an open popup
     // before delivery. Never swallow, synthesize or replay input. No hook remains installed at idle.
     internal sealed class RemotePasteInput : IDisposable
     {
@@ -46,6 +46,7 @@ namespace TableClipImg
         private int? _observedChordTime;
         private int _nativeItem = -1;
         private Task<Rect> _customItem;
+        private Action _filePaste;
 
         internal RemotePasteInput(ModifierKeyGuard guard, TableProjectionCoordinator projection)
         {
@@ -64,8 +65,21 @@ namespace TableClipImg
             if (target.ProcessId == 0 || !NativeClipboard.ShouldProjectPureImageForTarget(target.ProcessName, target.WindowTitle)) return;
             uint seq = NativeClipboard.GetClipboardSequenceNumber();
             if (seq == 0) return;
+            ArmGesture(seq, target, popup);
+        }
+
+        internal void ArmFile(uint seq, ForegroundWindowInfo target, IntPtr popup, Action paste)
+        {
+            Cancel();
+            if (seq == 0 || target.ProcessId == 0 || paste == null) return;
+            _filePaste = paste;
+            ArmGesture(seq, target, popup);
+        }
+
+        private void ArmGesture(uint seq, ForegroundWindowInfo target, IntPtr popup)
+        {
             bool menu = popup != IntPtr.Zero;
-            if (menu && !InProcess(popup, target.ProcessId)) return;
+            if (menu && !InProcess(popup, target.ProcessId)) { Cancel(); return; }
             BeginGesture(seq, target, popup);
             _hook = SetWindowsHookEx(menu ? WH_MOUSE_LL : WH_KEYBOARD_LL, menu ? _mouse : _keyboard, GetModuleHandle(null), 0);
             if (_hook == IntPtr.Zero) { Cancel(); return; }
@@ -83,14 +97,18 @@ namespace TableClipImg
         internal void CompleteMenuClick(bool paste)
         {
             bool active = _popup != IntPtr.Zero;
+            Action file = _filePaste;
             Cancel();
+            if (file != null) { if (active && paste) file(); return; }
             if (active && paste) _projection.HandleRemoteCommand(_seq, _target, ProjectionTrigger.MenuPasteCommand);
         }
 
         internal void CompleteKey(int key, int time)
         {
+            Action file = _filePaste;
             Cancel();
             if (!_guard.IsPasteChord(key)) return;
+            if (file != null) { file(); return; }
             _observedChordTime = time;
             _projection.HandleRemoteCommand(_seq, _target, ProjectionTrigger.PasteKeyIntent);
         }
@@ -119,6 +137,7 @@ namespace TableClipImg
         {
             if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
             _hook = _popup = _pressedWindow = IntPtr.Zero;
+            _filePaste = null;
             _nativeItem = -1;
             _customItem = null;
             _expiry.Stop();

@@ -1846,8 +1846,14 @@ namespace TableClipImg
                         batch.UseIncomingSnapshot();
                         F.RecordMaterializedRemoteFiles(batch.Descriptors,batch.ActualFileSizes,batch.ActualFileSha256s);
                     }
-                    else Check(result.Kind==RemoteVirtualFileKind.Skipped && batch.SkipReason=="recent-materialized-dedup" &&
-                        Directory.GetDirectories(work).Length==1,"second recovery republished or leaked");
+                    else
+                    {
+                        Check(result.Kind==RemoteVirtualFileKind.MaterializedFiles && batch.AwaitPaste &&
+                            !batch.RecoveredFromLocalBounce && batch.LocalFilePaths.Single()!=path &&
+                            ReadBatch(batch).Single().SequenceEqual(bytes), "repeat must wait with fresh bytes");
+                        batch.Discard();
+                        Check(Directory.GetDirectories(work).Length==1,"repeat leaked or deleted the delivered batch");
+                    }
                 }
             });
             Test("outbound and materialized echoes expire",delegate {
@@ -1953,6 +1959,38 @@ namespace TableClipImg
                 tcs.SetResult(new RemoteVirtualFileDispatchResult { Kind=RemoteVirtualFileKind.MaterializedFiles,
                     FileResult=new RemoteFileMaterializeResult { Handled=true,BatchDir=orphan } });
                 Check(!Directory.Exists(orphan), "timed-out worker left its batch");
+            });
+            Test("WeChat copy preserves actual bytes without a cloud session", delegate {
+                F.SetCloudPcTransferSessionOverrideForTest(false);
+                string dir=Directory.CreateDirectory(Path.Combine(root,"WeChat-source")).FullName;
+                string work=Path.Combine(root,"WeChat-out");
+                string path=Path.Combine(dir,"附件 01 (3).docx"), other=Path.Combine(dir,"空白.txt");
+                byte[] data=ZipLike(87822);
+                File.WriteAllBytes(path,data);
+                File.WriteAllBytes(other,new byte[0]);
+                Check(F.IsWeChatFileOwner("WeiXin.EXE") && F.IsWeChatFileOwner("WeChat") && F.IsWeChatFileOwner("WeChatAppEx") &&
+                    !F.IsWeChatFileOwner("WeChatBackup") && !F.IsWeChatFileOwner("ElinkClipboard"),"source match");
+                Check(!F.CreateShadowCopiesForLockedFiles(new[]{path},0,null,work).Created,"ordinary copy changed");
+                var copy=F.CreateShadowCopiesForLockedFiles(new[]{path,other},0,null,work,true);
+                Check(copy.Created && copy.FinalPaths.Count==2 && copy.CopiedBytes==data.Length &&
+                    Path.GetFileName(copy.FinalPaths[0])==Path.GetFileName(path) && copy.FinalPaths[0]!=path, "not an independent copy");
+                File.WriteAllText(path,"edit after copy");
+                Check(File.ReadAllBytes(copy.FinalPaths[0]).SequenceEqual(data) && new FileInfo(copy.FinalPaths[1]).Length==0,
+                    "source changed after publication");
+                uint wrote;
+                Check(F.WriteDropFilesToClipboard(Window,copy.FinalPaths,W.Seq,out wrote) && Has(N.CF_HDROP,F.BuildMultiDropFilesPayload(copy.FinalPaths)) &&
+                    Has(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(1u)), "missing Unicode HDROP or COPY effect");
+            });
+            Test("WeChat cut, folder, cache, missing, empty document and cancellation are atomic", delegate {
+                string dir=Directory.CreateDirectory(Path.Combine(root,"WeChat-skip")).FullName;
+                string work=Path.Combine(root,"WeChat-skip-out");
+                string path=Path.Combine(dir,"doc.PDF"), text=Path.Combine(dir,"a.txt");
+                File.WriteAllBytes(path,new byte[0]);
+                File.WriteAllText(text,"hello");
+                foreach (var item in new[]{dir,path,Path.Combine(dir,"missing"),Path.Combine(work,"cache"),@"\\server\share\a.txt"})
+                    Check(!F.CreateShadowCopiesForLockedFiles(new[]{text,item},0,null,work,true).Created,"partial publish: "+item);
+                Check(!F.CreateShadowCopiesForLockedFiles(new[]{text},F.DROPEFFECT_MOVE,null,work,true).Created &&
+                    F.CreateShadowCopiesForLockedFiles(new[]{text},0,()=>true,work,true).Cancelled && !Directory.Exists(work), "cut/cancelled copy");
             });
             Test("shadow cut bypass and cancellation cleans partial batch",delegate {
                 F.SetCloudPcTransferSessionOverrideForTest(true);

@@ -115,6 +115,22 @@ namespace TableClipImg
             p = Source == null ? IntPtr.Zero : Marshal.GetComInterfaceForObject(Source, typeof(System.Runtime.InteropServices.ComTypes.IDataObject));
             return p == IntPtr.Zero ? unchecked((int)0x800401d0) : 0;
         }
-        public static uint DragQueryFile(IntPtr h, uint i, StringBuilder s, uint count) { throw new NotSupportedException(); }
+        public static uint DragQueryFile(IntPtr h, uint i, StringBuilder s, uint count)
+        {
+            if (h == IntPtr.Zero) return 0;
+            IntPtr p = GlobalLock(h);
+            try
+            {
+                int size = checked((int)GlobalSize(h).ToUInt64());
+                if (size < 24 || Marshal.ReadInt32(p) != 20 || Marshal.ReadInt32(p,16) != 1) return 0;
+                string[] paths = Marshal.PtrToStringUni(IntPtr.Add(p,20), (size-20)/2)
+                    .Split(new[]{'\0'},StringSplitOptions.RemoveEmptyEntries);
+                if (i == uint.MaxValue) return (uint)paths.Length;
+                if (i >= paths.Length) return 0;
+                if (s != null && count > paths[i].Length) s.Append(paths[i]);
+                return (uint)paths[i].Length;
+            }
+            finally { GlobalUnlock(h); }
+        }
     }
 }

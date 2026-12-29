@@ -1,5 +1,13 @@
 # 版本记录
 
+## 3.3.20.0
+
+- 在 Windows 微信中复制附件后，跨机直通会尝试将文件路径或虚拟文件流转换为可供远控客户端和浏览器读取的标准文件列表。
+- 修复重复复制同一文件后需要先复制其他内容才能粘贴的问题。收到相同内容时静默暂存，粘贴时使用本次收到的文件。
+- 对 0 字节的 Office、WPS 和 PDF 文档进行重试，仍为空时提示检查下载状态。空白文本文件仍可正常传递。
+
+[下载此版本](https://github.com/yhy20010618-create/table-clip-img-releases/releases/tag/v3.3.20.0)
+
 ## 3.3.19.0
 
 - 正式程序统一为 [SnapDeck.exe](https://github.com/yhy20010618-create/table-clip-img-releases/releases/download/v3.3.19.0/SnapDeck.exe)。旧版原地更新后会尝试自动改名，同名文件已存在时不会覆盖它。旧快捷方式如无法打开，请重新指向新版程序。

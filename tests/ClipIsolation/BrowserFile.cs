@@ -1,0 +1,82 @@
+// Windows CI only. Compiled separately against the production executable.
+// All input is synthetic. Never run this on a user's clipboard.
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.Serialization;
+using System.Threading;
+using System.Windows.Forms;
+using TableClipImg;
+
+internal static class BrowserFile
+{
+    static object Native(string name, params object[] values)
+    {
+        var type = typeof(NativeClipboard).Assembly.GetType("TableClipImg.Win32Native", true);
+        return type.GetMethod(name, BindingFlags.Public | BindingFlags.Static).Invoke(null, values);
+    }
+
+    static void Require(bool ok, string label)
+    {
+        if (!ok) throw new InvalidOperationException(label);
+    }
+
+    static void Set(uint format, byte[] payload)
+    {
+        Require((bool)Native("SetBytesToClipboard", format, payload), "synthetic format");
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        Require(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted", "Requires a disposable GitHub runner");
+        bool stream = args[0] == "stream";
+        string path = Path.GetFullPath(args[1]);
+        var bytes = File.ReadAllBytes(path);
+        using (var source = new ClipboardListenerWindow())
+        using (var output = new ClipboardListenerWindow())
+        {
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+            var type = typeof(TrayAppContext);
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var tray = FormatterServices.GetUninitializedObject(type);
+            type.GetField("_settings", flags).SetValue(tray, new AppSettings { Enabled = true, PptBridgeEnabled = true });
+            type.GetField("_listener", flags).SetValue(tray, output);
+            Require((bool)Native("OpenClipboardRetry", source.Handle, 10, 10), "open");
+            try
+            {
+                Require((bool)Native("EmptyClipboard"), "empty");
+                if (stream)
+                {
+                    var d = new RemoteVirtualFileDescriptor { RawFileName = Path.GetFileName(path),
+                        HasFileSize = true, ExpectedSize = bytes.Length };
+                    Set(PptClipboardBridge.CF_FILEDESCRIPTORW, RemoteFilePasteBridge.BuildFileGroupDescriptorW(new[] { d }));
+                    Set(PptClipboardBridge.CF_FILECONTENTS, bytes);
+                }
+                else Set(NativeClipboard.CF_HDROP, RemoteFilePasteBridge.BuildMultiDropFilesPayload(new[] { path }));
+                Set(RemoteFilePasteBridge.CF_PREFERRED_DROPEFFECT, BitConverter.GetBytes(1u));
+                Set(NativeClipboard.CF_UNICODETEXT, System.Text.Encoding.Unicode.GetBytes("chat metadata\0"));
+            }
+            finally { Native("CloseClipboard"); }
+            uint seq = NativeClipboard.GetClipboardSequenceNumber();
+            type.GetMethod("StartWeChatFileCopyAsync", flags).Invoke(tray, new object[] { seq, stream });
+            var sw = Stopwatch.StartNew();
+            while ((uint)type.GetField("_readingFileSeq", flags).GetValue(tray) != 0 && sw.ElapsedMilliseconds < 8000)
+            {
+                Application.DoEvents();
+                Thread.Sleep(2);
+            }
+            Require((IntPtr)Native("GetClipboardOwner") == output.Handle, "normalization did not publish");
+            uint? effect;
+            var list = RemoteFilePasteBridge.ReadDropFilesFromClipboard(output.Handle, out effect);
+            Require(effect == 1 && list.Count == 1 && list[0] != path && Path.GetFileName(path) == Path.GetFileName(list[0]) &&
+                File.ReadAllBytes(list[0]).SequenceEqual(bytes), "HDROP content or copy effect");
+            Require(!Clipboard.ContainsText() && Clipboard.GetFileDropList()[0] == list[0], "consumer format");
+            Console.WriteLine("PASS Windows file drop " + args[0] + " bytes=" + bytes.Length);
+        }
+        return 0;
+    }
+}

@@ -36,6 +36,9 @@ namespace TableClipImg
     public sealed class RemoteFileMaterializeResult
     {
         public bool Handled, Skipped, Cancelled, RecoveredFromLocalBounce;
+        // Equal bytes cannot distinguish transport feedback from a new user copy.
+        // Only a paste command may publish this sequence's private snapshot.
+        internal bool AwaitPaste;
         // At least one member had only a declared length and a larger storage allocation.
         public bool UsedDeclaredLength;
         public string SkipReason, Error, BatchDir;
@@ -593,13 +596,78 @@ namespace TableClipImg
             catch { return false; }
         }
 
+        internal static bool IsWeChatFileOwner(string owner)
+        {
+            if (string.IsNullOrWhiteSpace(owner)) return false;
+            if (owner.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) owner = owner.Substring(0, owner.Length - 4);
+            return string.Equals(owner, "WeChat", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(owner, "Weixin", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(owner, "WeChatAppEx", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(owner, "WeixinAppEx", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Do not interpret message text, URLs or private WeChat data as paths.
+        // A null list on success denotes a virtual-only copy (read via OLE).
+        internal static bool TryReadWeChatCopy(uint seq, IntPtr owner, bool virtualOnly, out List<string> paths)
+        {
+            paths = null;
+            if (seq == 0 || owner == IntPtr.Zero || !Win32Native.OpenClipboardRetry(IntPtr.Zero, 3, 0)) return false;
+            try
+            {
+                if (NativeClipboard.GetClipboardSequenceNumber() != seq || Win32Native.GetClipboardOwner() != owner) return false;
+                if (CF_PREFERRED_DROPEFFECT != 0 && NativeClipboard.IsClipboardFormatAvailable(CF_PREFERRED_DROPEFFECT))
+                {
+                    byte[] effect = Win32Native.TryReadClipboardHGlobalBytes(CF_PREFERRED_DROPEFFECT, 64);
+                    if (effect == null || effect.Length < 4) return false;
+                    uint flags = Win32Native.ReadUInt32LE(effect, 0);
+                    if ((flags & DROPEFFECT_MOVE) != 0 || (flags != 0 && (flags & DROPEFFECT_COPY) == 0)) return false;
+                }
+                if (!virtualOnly)
+                {
+                    IntPtr drop = Win32Native.GetClipboardData(NativeClipboard.CF_HDROP);
+                    if (drop == IntPtr.Zero) return false;
+                    paths = Win32Native.ReadDropFilesFromHGlobal(drop, MaxFilesPerBatch);
+                    if (paths.Count == 0 || paths.Count != Win32Native.DragQueryFile(drop, 0xffffffffu, null, 0)) return false;
+                }
+                return NativeClipboard.GetClipboardSequenceNumber() == seq && Win32Native.GetClipboardOwner() == owner;
+            }
+            finally { Win32Native.CloseClipboard(); }
+        }
+
+        internal static bool IsImageFile(string path)
+        {
+            switch (Path.GetExtension(path).ToLowerInvariant())
+            {
+                case ".png": case ".bmp": case ".gif": case ".jpg": case ".jpeg":
+                case ".webp": case ".tif": case ".tiff": case ".heic": case ".avif":
+                    return true;
+                default: return false;
+            }
+        }
+
+        // A genuine empty text file is valid. A zero-length Office/PDF file cannot
+        // contain a document and may be a not-yet-downloaded chat attachment.
+        private static bool EmptyDocument(string name, long size)
+        {
+            if (size != 0) return false;
+            switch (Path.GetExtension(name).ToLowerInvariant())
+            {
+                case ".doc": case ".docx": case ".docm": case ".wps":
+                case ".xls": case ".xlsx": case ".xlsm": case ".et":
+                case ".ppt": case ".pptx": case ".pptm": case ".dps": case ".pdf":
+                    return true;
+                default: return false;
+            }
+        }
+
         public static LockedShadowResult CreateShadowCopiesForLockedFiles(
-            IList<string> filePaths, uint preferredDropEffect = 0, Func<bool> isCancelled = null, string overrideDropRoot = null)
+            IList<string> filePaths, uint preferredDropEffect = 0, Func<bool> isCancelled = null, string overrideDropRoot = null,
+            bool weChatCopy = false)
         {
             Stopwatch sw = Stopwatch.StartNew();
             LockedShadowResult res = new LockedShadowResult();
             if ((preferredDropEffect & DROPEFFECT_MOVE) != 0) { res.Skipped = true; res.SkipReason = "move-cut-passthrough"; return res; }
-            if (!IsCloudPcTransferSessionActive()) { res.Skipped = true; res.SkipReason = "no-cloud-session"; return res; }
+            if (!weChatCopy && !IsCloudPcTransferSessionActive()) { res.Skipped = true; res.SkipReason = "no-cloud-session"; return res; }
             if (isCancelled != null && isCancelled()) { res.Cancelled = true; return res; }
             if (filePaths == null || filePaths.Count == 0) { res.Skipped = true; res.SkipReason = "empty-paths"; return res; }
             if (filePaths.Count > MaxFilesPerBatch) { res.Skipped = true; res.SkipReason = "too-many-files:" + filePaths.Count; return res; }
@@ -616,9 +684,16 @@ namespace TableClipImg
                 if (IsPathInsideDropCache(p) || (!string.IsNullOrEmpty(overrideDropRoot) && IsPathInsideDirectory(p, overrideDropRoot))) { res.Skipped = true; res.SkipReason = "inside-drop-cache"; return res; }
                 try
                 {
+                    if (weChatCopy && (p.Length < 3 || p[1] != ':' || p[2] != '\\' || p.IndexOf(':', 2) >= 0 ||
+                        new DriveInfo(p.Substring(0, 1)).DriveType != DriveType.Fixed))
+                    { res.Skipped = true; res.SkipReason = "non-local-path"; return res; }
                     if (Directory.Exists(p)) { res.Skipped = true; res.SkipReason = "contains-directory"; return res; }
                     FileInfo fi = new FileInfo(p);
                     if (!fi.Exists) { res.Skipped = true; res.SkipReason = "file-missing"; return res; }
+                    if (weChatCopy && (fi.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0)
+                    { res.Skipped = true; res.SkipReason = "not-local-file"; return res; }
+                    if (weChatCopy && EmptyDocument(fi.Name, fi.Length))
+                    { res.Skipped = true; res.SkipReason = "empty-document"; return res; }
                     if (fi.Length < 0 || fi.Length > MaxBatchTotalBytes || declaredBatchTotal > MaxBatchTotalBytes - fi.Length) { res.Skipped = true; res.SkipReason = "exceeds-100mb-limit"; return res; }
                     declaredSizes[i] = fi.Length; fileNames[i] = fi.Name; declaredBatchTotal += fi.Length;
                 }
@@ -630,7 +705,7 @@ namespace TableClipImg
             for (int i = 0; i < filePaths.Count; i++)
             {
                 if (isCancelled != null && isCancelled()) { res.Cancelled = true; return res; }
-                if (NeedsReadWriteShadow(filePaths[i])) { isLocked[i] = true; lockedCount++; }
+                if (weChatCopy || NeedsReadWriteShadow(filePaths[i])) { isLocked[i] = true; lockedCount++; }
                 else unlockedTotalBytes += declaredSizes[i];
             }
             if (lockedCount == 0) { res.Skipped = true; res.SkipReason = "no-locked-files"; return res; }
@@ -685,6 +760,9 @@ namespace TableClipImg
                         copiedSha = BytesToLowerHex(sha.Hash);
                         dstFs.Flush();
                     }
+                    if (weChatCopy && (fileCopied != declaredSizes[i] || !hasSrcWt ||
+                        File.GetLastWriteTimeUtc(srcPath) != srcWt))
+                    { res.Skipped = true; res.SkipReason = "source-changing"; return res; }
                     copiedLockedBytes += fileCopied;
                     string destName = Path.GetFileName(destPath);
                     if (string.IsNullOrEmpty(res.FirstLockedFileName)) res.FirstLockedFileName = destName;
@@ -1690,8 +1768,18 @@ namespace TableClipImg
                             if (ShouldSuppressEchoWithContentHashes(descriptors, matRes.ActualFileSizes, matRes.ActualFileSha256s,
                                 out confirmedEchoReason, null, bypassOutgoingEchoCheck, checkActiveOutgoingEcho))
                             {
-                                matRes.Discard();
-                                return MakeSkip(confirmedEchoReason, descriptors);
+                                if (!expectedSequence.HasValue)
+                                {
+                                    matRes.Discard();
+                                    return MakeSkip(confirmedEchoReason, descriptors);
+                                }
+                                // The tray can retain one verified, sequence-bound batch. Never
+                                // return a previous file or re-open an original path for this paste.
+                                matRes.AwaitPaste = true;
+                                return new RemoteVirtualFileDispatchResult {
+                                    Kind = RemoteVirtualFileKind.MaterializedFiles, FileResult = matRes,
+                                    ObservedSequenceAfterRead = seqAfter, DelayedRenderSeqFollowed = delayedFollowed
+                                };
                             }
                         }
 
@@ -1859,6 +1947,12 @@ namespace TableClipImg
                         if (original.tymed != 0) Win32Native.ReleaseStgMedium(ref original);
                     }
 
+                    if (EmptyDocument(safeName, fileBytesWritten))
+                    {
+                        res.Error = "empty-document";
+                        shouldRetry = true;
+                        return res;
+                    }
                     batchWrittenTotal += fileBytesWritten;
                     if (!hashOnly) res.LocalFilePaths.Add(destPath);
                     res.ActualFileSizes.Add(fileBytesWritten); res.ActualFileSha256s.Add(fileSha256);
