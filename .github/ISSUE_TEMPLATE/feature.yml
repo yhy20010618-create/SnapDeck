@@ -1,0 +1,17 @@
+name: 功能建议
+description: 分享你想解决的问题和使用场景
+body:
+  - type: textarea
+    id: use
+    attributes:
+      label: 使用场景
+      description: 目前需要做哪些操作，哪一步不方便？
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 期望的体验
+      description: 最好给出一组不含个人信息的输入和预期结果。
+    validations:
+      required: true

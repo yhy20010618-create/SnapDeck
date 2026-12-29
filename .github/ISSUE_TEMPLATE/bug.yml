@@ -1,0 +1,27 @@
+name: 问题反馈
+description: 报告截图、贴图、OCR、表格转图或跨机复制问题
+body:
+  - type: markdown
+    attributes:
+      value: 敏感安全问题请使用 [私密报告](https://github.com/yhy20010618-create/SnapDeck/security/advisories/new)。请勿附上真实文档、账户凭据或完整日志。
+  - type: input
+    id: version
+    attributes:
+      label: SnapDeck 和 Windows 版本
+      placeholder: 例如 SnapDeck 3.3.17，Windows 11 x64
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请用模拟数据描述涉及的应用、操作顺序及复制方向。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果和实际结果
+      description: 如果与缩放或屏幕位置有关，请附上显示器数量及缩放比例。
+    validations:
+      required: true
