@@ -71,7 +71,7 @@ namespace TableClipImg
                 exitCode = RunStressGdi(args[1], args[2]); return true;
             }
 
-            // CLI instant GDI engine test: TableClipImg.exe --selftest-gdi <input.html> <output.png> [--scale 1.5]
+            // CLI instant GDI engine test: SnapDeck.exe --selftest-gdi <input.html> <output.png> [--scale 1.5]
             if (args != null && args.Length >= 3 && string.Equals(args[0], "--selftest-gdi", StringComparison.OrdinalIgnoreCase))
             {
                 Program.AttachConsole(-1);
@@ -83,7 +83,7 @@ namespace TableClipImg
                 exitCode = RunSelfTestGdi(args[1], args[2], scale); return true;
             }
 
-            // CLI self-test mode: TableClipImg.exe --selftest <input.html> <output.png> [--scale 1.5]
+            // CLI self-test mode: SnapDeck.exe --selftest <input.html> <output.png> [--scale 1.5]
             if (args != null && args.Length >= 3 && string.Equals(args[0], "--selftest", StringComparison.OrdinalIgnoreCase))
             {
                 Program.AttachConsole(-1);
@@ -1757,10 +1757,29 @@ namespace TableClipImg
                     }
                 }
 
-                // Version sanity check for 3.3.18.0
+                // An older client installs into its own filename before calling --post-update.
+                string oldName = Path.Combine(tempDir, "TableClipImg.exe"), newName = Path.Combine(tempDir, "SnapDeck.exe");
+                File.WriteAllText(oldName, "verified");
+                string target = null, args = null;
+                ProcessLaunchAction launch = delegate(ProcessStartInfo p) { target = p.FileName; args = p.Arguments; };
+                if (!UpdateManager.TryRenameLegacyUpdate(oldName, 37, launch) || target != newName ||
+                    args != "--post-update 37" || File.Exists(oldName) || File.ReadAllText(newName) != "verified")
+                    failures.Add("FAIL_RenameLegacyUpdate");
+                target = null;
+                File.WriteAllText(oldName, "incoming");
+                if (UpdateManager.TryRenameLegacyUpdate(newName, 37, launch) ||
+                    UpdateManager.TryRenameLegacyUpdate(oldName, 37, launch) || target != null ||
+                    File.ReadAllText(newName) != "verified" || File.ReadAllText(oldName) != "incoming")
+                    failures.Add("FAIL_RenameCollision");
+                File.Delete(newName);
+                if (UpdateManager.TryRenameLegacyUpdate(oldName, 37,
+                    delegate { throw new System.ComponentModel.Win32Exception(5); }, delegate { }) ||
+                    File.Exists(newName) || File.ReadAllText(oldName) != "incoming" ||
+                    Path.GetFileName(UpdateManager.PendingUpdateExePath) != "SnapDeck.exe")
+                    failures.Add("FAIL_RenameRollback");
                 Version curVer = UpdateManager.GetCurrentVersion();
-                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 18 || curVer.Revision != 0 ||
-                    UpdateManager.FormatShortVersion(curVer) != "v3.3.18")
+                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 19 || curVer.Revision != 0 ||
+                    UpdateManager.FormatShortVersion(curVer) != "v3.3.19")
                 {
                     failures.Add("FAIL_5G_VersionMismatch(" + curVer + ")");
                 }
@@ -2777,7 +2796,7 @@ namespace TableClipImg
                 {
                     g.DrawString("https://github.com/yhy20010618-create", f, brUrl, 20f, 22f);
                     g.DrawString("Error 1450 (0x5AA): Insufficient system resources", f, brErr, 20f, 66f);
-                    g.DrawString(@"C:\Apps\SnapDeck\TableClipImg.exe", f, brPath, 20f, 110f);
+                    g.DrawString(@"C:\Apps\SnapDeck\SnapDeck.exe", f, brPath, 20f, 110f);
                 }
             }
             return bmp;
@@ -2926,7 +2945,7 @@ namespace TableClipImg
                 string exp3 =
                     "https://github.com/yhy20010618-create\n" +
                     "Error 1450 (0x5AA): Insufficient system resources\n" +
-                    @"C:\Apps\SnapDeck\TableClipImg.exe";
+                    @"C:\Apps\SnapDeck\SnapDeck.exe";
                 using (System.Drawing.Bitmap img3 = GenerateOcrDarkCodeTerminalSampleBitmap())
                 {
                     OcrRecognitionResult r3 = NativeOcrEngine.Recognize(img3);
@@ -2939,7 +2958,7 @@ namespace TableClipImg
                     if (!r3.Success || r3.UsedFallbackEngine) failures.Add("FAIL_3A_NotUsingPPOCRv5");
                     if (t3.IndexOf("1450", StringComparison.Ordinal) < 0) failures.Add("FAIL_3B_Missing1450");
                     if (t3.IndexOf("0x5AA", StringComparison.Ordinal) < 0) failures.Add("FAIL_3C_Missing0x5AA");
-                    if (t3.IndexOf("TableClipImg.exe", StringComparison.Ordinal) < 0) failures.Add("FAIL_3D_MissingExeName");
+                    if (t3.IndexOf("SnapDeck.exe", StringComparison.Ordinal) < 0) failures.Add("FAIL_3D_MissingExeName");
                     if (acc3 < 0.96) failures.Add(string.Format("FAIL_3E_AccBelow96({0:P2})", acc3));
                 }
 

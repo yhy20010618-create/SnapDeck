@@ -26,7 +26,7 @@ if (-not (Test-Path $icoPath)) {
 }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-$outExe = if ([string]::IsNullOrWhiteSpace($OutExePath)) { Join-Path $dist 'TableClipImg.exe' } else { $OutExePath }
+$outExe = if ([string]::IsNullOrWhiteSpace($OutExePath)) { Join-Path $dist 'SnapDeck.exe' } else { $OutExePath }
 $outDir = Split-Path -Parent $outExe
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
 
@@ -91,7 +91,7 @@ try {
         $args += $testFiles
     }
 
-    Write-Output "Building SnapDeck v3.3.18 ($outExe, WithTests=$WithTests) ..."
+    Write-Output "Building SnapDeck v3.3.19 ($outExe, WithTests=$WithTests) ..."
     & $csc @args
     if ($LASTEXITCODE -ne 0) {
         throw "csc failed with exit code $LASTEXITCODE"

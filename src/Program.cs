@@ -7,10 +7,10 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("SnapDeck - 极速截图·贴图·高精度离线OCR·表格补图·跨机PPT与原文件直通·防卡键")]
-[assembly: AssemblyDescription("SnapDeck v3.3.18 · 截图、长截图、贴图、离线文字识别、在线表格转图与跨机直通，支持浅色、深色和跟随系统。")]
+[assembly: AssemblyDescription("SnapDeck v3.3.19 · 截图、长截图、贴图、离线文字识别、在线表格转图与跨机直通，支持浅色、深色和跟随系统。")]
 [assembly: AssemblyProduct("SnapDeck")]
-[assembly: AssemblyVersion("3.3.18.0")]
-[assembly: AssemblyFileVersion("3.3.18.0")]
+[assembly: AssemblyVersion("3.3.19.0")]
+[assembly: AssemblyFileVersion("3.3.19.0")]
 
 namespace TableClipImg
 {
@@ -164,6 +164,10 @@ namespace TableClipImg
             }
 
             if (!justUpdated) UpdateManager.CleanupPostUpdateArtifacts(0, null);
+            // Legacy updaters replace the old filename in place. Hand off only after
+            // their cleanup, while this instance still owns the single-instance lock.
+            if (justUpdated && UpdateManager.TryRenameLegacyUpdate(Application.ExecutablePath,
+                    System.Diagnostics.Process.GetCurrentProcess().Id)) return 0;
             if (AppSettings.IsAutoStartEnabled()) AppSettings.SetAutoStart(true, Application.ExecutablePath);
             AppLogger.Log("SnapDeck " + UpdateManager.FormatShortVersion(UpdateManager.GetCurrentVersion()) + " started: " + Application.ExecutablePath + (justUpdated ? " (post-update)" : ""));
 

@@ -59,7 +59,7 @@ namespace TableClipImg
                         "mstsc.exe", "msrdc.exe", "ToDesk.exe", "AnyDesk.exe", "SunloginClient.exe", "vmware-view.exe",
                         "totalcmd64.exe", "dopus.exe", "7zFM.exe", "WinRAR.exe", "Bandizip.exe",
                         "EXCEL.EXE", "et.exe", "WINWORD.EXE", "wps.exe", "wpsoffice.exe", "POWERPNT.EXE", "wpp.exe",
-                        "TableClipImg.exe", "ImeService.exe", "DoubaoImeSettings.exe", "TextInputHost.exe", "SearchHost.exe"
+                        "SnapDeck.exe", "TableClipImg.exe", "ImeService.exe", "DoubaoImeSettings.exe", "TextInputHost.exe", "SearchHost.exe"
                     };
                     foreach (string proc in mustPassthroughZeroTouch)
                     {

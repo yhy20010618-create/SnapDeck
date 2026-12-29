@@ -43,6 +43,9 @@ function Export-ProbeSources([string]$project, [string]$ns) {
         (Section $s 'public static string GetProcessNameFromWindow' 'public static Bitmap TryReadClipboardImage') +
         (Section $s 'public static Bitmap DecodeDibToBitmap' '/// Zero-Accessibility-Impact') + '}'
     Save-Part 'NativeClipboard' $s
+    if (Test-Path -LiteralPath (Join-Path $sourceDir 'ScreenshotTransfer.cs')) {
+        Save-Part 'ScreenshotTransfer' (Read-Part 'ScreenshotTransfer')
+    }
     $s = Read-Part 'RemoteFilePasteBridge'
     $s = (Section $s 'using System;' 'private static bool DetectCloudPcGuestUncached') +
         'private static bool DetectCloudPcGuestUncached() { return false; } internal static bool IsProcessRunning(string p) { return false; }' +

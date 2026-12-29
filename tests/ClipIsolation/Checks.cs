@@ -95,11 +95,69 @@ namespace TableClipImg
                     W.FailSet=1;
                     Check(!N.WriteStandaloneImageClipboard(Window,bmp,out seq) && seq==0 && !W.IsClipboardFormatAvailable(N.CF_PNG), "failed primary write reported success");
                     W.FailSet=2;
-                    Check(!N.WriteStandaloneImageClipboard(Window,bmp,out seq) && seq==0, "failed PNG write reported success");
+                    Check(!N.WriteStandaloneImageClipboard(Window,bmp,out seq) && seq==0, "failed DIB write reported success");
                     Check(N.WriteStandaloneImageClipboard(Window,bmp,out seq) && seq==W.Seq && W.IsClipboardFormatAvailable(N.CF_DIB) &&
                         W.IsClipboardFormatAvailable(N.CF_PNG) && !W.IsClipboardFormatAvailable(N.CF_EXCLUDE_MONITOR),"failed retry");
                 }
             });
+#if !COMPARE
+            Test("SnapDeck PNG and DIB are exact at odd width and high DPI", delegate {
+                Check(N.IsTransientOverlayOrSelfProcess("SnapDeck.exe") && N.IsTransientOverlayOrSelfProcess("TableClipImg.exe"), "self process");
+                foreach (var fmt in new[] { System.Drawing.Imaging.PixelFormat.Format24bppRgb, System.Drawing.Imaging.PixelFormat.Format32bppPArgb })
+                using (var bmp = new System.Drawing.Bitmap(907,608,fmt))
+                {
+                    bmp.SetResolution(192,192);
+                    using (var g = System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.Clear(System.Drawing.Color.FromArgb(250,250,249));
+                        for (int x=1;x<907;x+=4) g.DrawLine(System.Drawing.Pens.Black,x,12,x,580);
+                        g.DrawLine(System.Drawing.Pens.Magenta,0,607,906,0);
+                    }
+                    byte[] expected = N.ConvertBitmap24ToDib(bmp);
+                    uint seq;
+                    Check(N.WriteStandaloneImageClipboard(Window,bmp,out seq) && W.EnumClipboardFormats(0)==N.CF_PNG, "PNG priority");
+                    Check(!W.IsClipboardFormatAvailable(N.CF_RTF) && Has(N.CF_DIB,expected), "local DIB changed");
+                    byte[] png = W.TryReadClipboardHGlobalBytes(N.CF_PNG);
+                    Check(N.ConvertPngToWhiteBgDib24(png).SequenceEqual(expected), "PNG changed pixels");
+                }
+            });
+            Test("Cloud screenshot survives lost PNG and damaged DIB without altering later copies", delegate {
+                using(var bmp=new System.Drawing.Bitmap(907,608,System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                {
+                    using (var g=System.Drawing.Graphics.FromImage(bmp))
+                    {
+                        g.Clear(System.Drawing.Color.White);
+                        g.DrawLine(System.Drawing.Pens.Blue,0,0,906,607);
+                    }
+                    uint seq;
+                    Check(N.WriteStandaloneImageClipboard(Window,bmp,out seq,true), "source write");
+                    byte[] rtf=W.TryReadClipboardHGlobalBytes(N.CF_RTF), png=ScreenshotTransfer.ReadOriginal(rtf);
+                    byte[] dib=N.ConvertBitmap24ToDib(bmp), noisy=(byte[])dib.Clone();
+                    Check(png!=null && Has(N.CF_PNG,png), "embedded bytes differ");
+                    for(int y=0;y<608;y++)noisy[40+(607-y)*2724+3*(299+y)+1]=0;
+                    W.Reset(); Put(N.CF_DIB,noisy); Put(N.CF_RTF,rtf); W.Owner=new IntPtr(512);
+                    var entries=N.ReadRemoteScreenshot(W.Seq,W.Owner);
+                    Check(entries!=null && Has(N.CF_DIB,noisy), "read changed clipboard");
+                    uint before=W.Seq;
+                    Check(N.RestoreRemoteScreenshot(Window,before,W.Owner,entries,out seq) && Has(N.CF_DIB,dib) && Has(N.CF_PNG,png), "lossless restore");
+                    Check(!N.CanReadRemoteScreenshot(), "self replay");
+                    W.Reset(); Put(N.CF_DIB,noisy); Put(N.CF_RTF,rtf); W.Owner=new IntPtr(512);
+                    before=W.Seq;
+                    W.AtOpen=delegate { W.Seq++; };
+                    Check(!N.RestoreRemoteScreenshot(Window,before,W.Owner,entries,out seq) && W.EmptyCalls==0, "overwrote new sequence");
+                    Check(!N.RestoreRemoteScreenshot(Window,W.Seq,new IntPtr(513),entries,out seq) && W.EmptyCalls==0, "changed owner");
+                    Put(N.CF_EXCLUDE_MONITOR,new byte[4]);
+                    Check(N.ReadRemoteScreenshot(W.Seq,W.Owner)==null && !N.RestoreRemoteScreenshot(Window,W.Seq,W.Owner,entries,out seq)
+                        && W.EmptyCalls==0, "removed clipboard exclusion marker");
+                    Put(N.CF_UNICODETEXT,Text);
+                    Check(!N.CanReadRemoteScreenshot() && !N.RestoreRemoteScreenshot(Window,W.Seq,W.Owner,entries,out seq) &&
+                        W.EmptyCalls==0 && Has(N.CF_UNICODETEXT,Text), "mixed content");
+                    rtf[rtf.Length/2]=rtf[rtf.Length/2]==(byte)'0' ? (byte)'1' : (byte)'0';
+                    Check(ScreenshotTransfer.ReadOriginal(rtf)==null && ScreenshotTransfer.ReadOriginal(new byte[40])==null &&
+                        ScreenshotTransfer.PictureRtf(new byte[ScreenshotTransfer.MaxPng+1])==null, "corrupt or oversized");
+                }
+            });
+#endif
             Test("file write revalidates sequence after target check",delegate {
                 uint seq; int calls=0;
                 Put(P.CF_FILEDESCRIPTORW,Original);

@@ -80,12 +80,14 @@ namespace TableClipImg
         private static int _checkInFlight;
 
         public static string PendingUpdateDir { get { return Path.Combine(AppSettings.DataDir, "PendingUpdate"); } }
-        public static string PendingUpdateExePath { get { return Path.Combine(PendingUpdateDir, "TableClipImg.exe"); } }
+        internal const string ExeName = "SnapDeck.exe";
+        private const string LegacyExeName = "TableClipImg.exe";
+        public static string PendingUpdateExePath { get { return Path.Combine(PendingUpdateDir, ExeName); } }
 
         public static Version GetCurrentVersion()
         {
             try { Version v = Assembly.GetExecutingAssembly().GetName().Version; if (v != null) return v; } catch { }
-            return new Version(3, 3, 18, 0);
+            return new Version(3, 3, 19, 0);
         }
 
         public static string FormatShortVersion(Version v)
@@ -134,7 +136,8 @@ namespace TableClipImg
             if (!string.IsNullOrEmpty(tag))
             {
                 list.Add(new DownloadCandidate("自有高速通道", RelayDownloadBaseUrl + tag + "/app.bin"));
-                list.Add(new DownloadCandidate("自有高速通道(备用)", RelayDownloadBaseUrl + tag + "/TableClipImg.exe"));
+                // The existing relay has a fixed allowlist, including old installations.
+                list.Add(new DownloadCandidate("自有高速通道(备用)", RelayDownloadBaseUrl + tag + "/" + LegacyExeName));
             }
             list.Add(new DownloadCandidate("GitHub 直连", manifest.downloadUrl));
             list.Add(new DownloadCandidate("公共容灾镜像", PublicMirrorPrefix + manifest.downloadUrl));
@@ -289,7 +292,7 @@ namespace TableClipImg
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "GET"; req.Timeout = req.ReadWriteTimeout = timeoutMs;
             req.AllowAutoRedirect = true; req.MaximumAutomaticRedirections = 6;
-            req.UserAgent = "TableClipImg-Updater/" + GetCurrentVersion();
+            req.UserAgent = "SnapDeck-Updater/" + GetCurrentVersion();
             req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             {
@@ -317,7 +320,7 @@ namespace TableClipImg
                         HttpWebRequest req = (HttpWebRequest)WebRequest.Create(c.Url);
                         req.Method = "GET"; req.Timeout = 12000; req.ReadWriteTimeout = 30000;
                         req.AllowAutoRedirect = true; req.MaximumAutomaticRedirections = 6;
-                        req.UserAgent = "TableClipImg-Updater/" + GetCurrentVersion();
+                        req.UserAgent = "SnapDeck-Updater/" + GetCurrentVersion();
 
                         using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                         {
@@ -410,6 +413,34 @@ namespace TableClipImg
             return res;
         }
 
+        internal static bool TryRenameLegacyUpdate(string currentExe, int myPid,
+            ProcessLaunchAction launcher = null, Action<int> sleeper = null)
+        {
+            if (!string.Equals(Path.GetFileName(currentExe), LegacyExeName, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string target = Path.Combine(Path.GetDirectoryName(currentExe), ExeName);
+            try
+            {
+                // Never replace or launch a pre-existing file, or clean up its pending update.
+                if (File.Exists(target + ".new") || File.Exists(target + ".old") ||
+                    (File.GetAttributes(currentExe) & FileAttributes.ReparsePoint) != 0) return false;
+                File.Move(currentExe, target);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Log("Keeping original update filename: " + ex.Message);
+                return false;
+            }
+
+            // The child waits for this process to exit before acquiring the same mutex.
+            var result = TryLaunchUpdatedExecutable(target, "--post-update " + myPid,
+                null, launcher, sleeper);
+            if (result.Succeeded) return true;
+            try { File.Move(target, currentExe); }
+            catch (Exception ex) { AppLogger.Log("Could not restore original update filename: " + ex.Message); }
+            return false;
+        }
+
         public static UpdateLaunchAttemptResult ApplyAndRestartCore(
             string currentExe, string stagedNewExePath, string pendingUpdateDir, int myPid,
             Action onBeforeLaunch, Action onRollbackReacquire,
@@ -420,7 +451,7 @@ namespace TableClipImg
             bool swapped = PerformAtomicFileSwap(currentExe, stagedNewExePath, backupOld, out swapErr);
             if (!swapped)
             {
-                string fb = Path.Combine(AppSettings.DataDir, "TableClipImg.exe");
+                string fb = Path.Combine(AppSettings.DataDir, ExeName);
                 File.Copy(stagedNewExePath, fb, true);
                 try { File.Delete(stagedNewExePath); } catch { }
                 targetToLaunch = fb; oldToCleanup = "";
@@ -439,7 +470,7 @@ namespace TableClipImg
                 if (!string.IsNullOrEmpty(pendingUpdateDir) && File.Exists(targetToLaunch))
                 {
                     Directory.CreateDirectory(pendingUpdateDir);
-                    preservedPath = Path.Combine(pendingUpdateDir, "TableClipImg.exe");
+                    preservedPath = Path.Combine(pendingUpdateDir, ExeName);
                     File.Copy(targetToLaunch, preservedPath, true);
                     AppLogger.Log("Preserved verified update binary at: " + preservedPath);
                 }
@@ -677,7 +708,7 @@ namespace TableClipImg
             var demo = new UpdateManifest { version = "3.3.9.0", size = 820 * 1024, notes = "• 抗企业杀软热替换加固" };
             using (var f = new UpdatePromptForm(demo, new Version(3, 3, 8, 0), new Version(3, 3, 9, 0), null, null, null, isDark))
             {
-                f.ApplyBlockedDegradedUiState("安全软件拦截了自动启动（错误码 1450），已保留验签新版文件，可将目录加入信任区后手动启动。", @"%LOCALAPPDATA%\TableClipImg\PendingUpdate\TableClipImg.exe");
+                f.ApplyBlockedDegradedUiState("安全软件拦截了自动启动（错误码 1450），已保留验签新版文件，可将目录加入信任区后手动启动。", @"%LOCALAPPDATA%\TableClipImg\PendingUpdate\SnapDeck.exe");
                 return AppleTheme.CaptureFormBitmap(f, true);
             }
         }

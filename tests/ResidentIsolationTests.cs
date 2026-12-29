@@ -121,7 +121,7 @@ namespace TableClipImg
             seq = WriteOK ? ++Sequence : 0;
             return WriteOK;
         }
-        internal static bool CopyImage(IntPtr h, Bitmap b, out uint seq) { return Write(h, "image", out seq); }
+        internal static bool CopyImage(IntPtr h, Bitmap b, out uint seq, bool transfer = false) { return Write(h, "image", out seq); }
         internal static Bitmap Edit(Bitmap b, bool large, out bool pin)
         {
             pin = false;

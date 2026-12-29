@@ -1527,7 +1527,8 @@ namespace TableClipImg
 
         private bool CopyCaptureWithFeedback(Bitmap image, string failure = "复制截图失败，请重试")
         {
-            try { if (WriteStandaloneImageNoConflict(image)) return true; }
+            try { if (WriteStandaloneImageNoConflict(image, _settings.Enabled && _settings.PptBridgeEnabled &&
+                RemoteFilePasteBridge.IsCloudPcGuestEnvironment())) return true; }
             catch (Exception ex) { AppLogger.Log("Copy capture failed: " + ex.Message); }
             if (!_timersDisposed)
             {
@@ -1632,14 +1633,14 @@ namespace TableClipImg
             finally { imageOwned.Dispose(); }
         }
 
-        private bool WriteStandaloneImageNoConflict(Bitmap bmp)
+        private bool WriteStandaloneImageNoConflict(Bitmap bmp, bool transfer = false)
         {
             if (bmp == null || _timersDisposed) return false;
             _isWritingOwnClipboard = true;
             try
             {
                 uint seq;
-                if (!NativeClipboard.WriteStandaloneImageClipboard(_listener.Handle, bmp, out seq)) return false;
+                if (!NativeClipboard.WriteStandaloneImageClipboard(_listener.Handle, bmp, out seq, transfer)) return false;
                 _lastOwnSequence = _lastProcessedSequence = seq;
                 CancelAllPendingClipboardWork();
                 return true;
@@ -2200,6 +2201,32 @@ namespace TableClipImg
             _projection.HandleForegroundTargetChanged(info);
         }
 
+        private uint _readingScreenshotSeq;
+
+        private async void RestoreRemoteScreenshotAsync(uint seq)
+        {
+            if (seq == 0 || seq == _readingScreenshotSeq) return;
+            IntPtr owner = Win32Native.GetClipboardOwner();
+            _readingScreenshotSeq = seq;
+            try
+            {
+                var entries = await Task.Run(delegate { return NativeClipboard.ReadRemoteScreenshot(seq, owner); });
+                if (entries == null || _exiting || _timersDisposed || !_settings.Enabled || !_settings.PptBridgeEnabled ||
+                    _readingScreenshotSeq != seq || NativeClipboard.GetClipboardSequenceNumber() != seq ||
+                    !NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName())) return;
+                _isWritingOwnClipboard = true;
+                try
+                {
+                    uint restored;
+                    if (NativeClipboard.RestoreRemoteScreenshot(_listener.Handle, seq, owner, entries, out restored))
+                        _lastOwnSequence = _lastProcessedSequence = restored;
+                }
+                finally { _isWritingOwnClipboard = false; }
+            }
+            catch (Exception ex) { AppLogger.Log("Screenshot transfer skipped: " + ex.GetType().Name); }
+            finally { if (_readingScreenshotSeq == seq) _readingScreenshotSeq = 0; }
+        }
+
         private void OnClipboardChanged()
         {
             if (_isWritingOwnClipboard) return;
@@ -2294,6 +2321,12 @@ namespace TableClipImg
                     if (TryExecuteLocalPptPackNow(seq, ownerNow)) return;
                     _debounceTimer.Interval = PptRetryDebounceMs; _debounceTimer.Start();
                     return;
+                }
+
+                if (!RemoteFilePasteBridge.IsCloudPcGuestEnvironment() &&
+                    NativeClipboard.IsRemoteDesktopClipboardOwner(ownerNow) && NativeClipboard.CanReadRemoteScreenshot())
+                {
+                    RestoreRemoteScreenshotAsync(seq);
                 }
 
                 if (RemoteFilePasteBridge.IsCloudPcGuestEnvironment() &&

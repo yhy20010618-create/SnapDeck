@@ -471,6 +471,9 @@ namespace TableClipImg
 
         public static void RunAutoScrollRegression()
         {
+            using (var border = HollowRegionFrameForm.CreateBorderRegion(new Size(907,608)))
+                RequireCapture(!border.IsVisible(new Rectangle(5,5,907,608)) && border.IsVisible(1,10),
+                    "frame paints over selection");
             VerifyAutoScrollSteps(320, 100, 0, 0);
             VerifyAutoScrollSteps(410, 100, 55, 30);
             VerifyAutoScrollSteps(820, 90, 0, 0);

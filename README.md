@@ -4,7 +4,7 @@
 <h1 align="center">SnapDeck</h1>
 <p align="center">Windows 截图、长截图、桌面贴图与离线文字识别</p>
 <p align="center">
-  <a href="https://github.com/yhy20010618-create/table-clip-img-releases/releases/latest"><strong>下载 Windows x64 正式版</strong></a> ·
+  <a href="https://github.com/yhy20010618-create/table-clip-img-releases/releases/latest/download/SnapDeck.exe"><strong>下载 SnapDeck.exe · Windows x64</strong></a> ·
   <a href="#从源码构建">从源码构建</a> ·
   <a href="docs/privacy.md">隐私与联网说明</a> ·
   <a href="SECURITY.md">报告安全问题</a>
@@ -22,7 +22,7 @@
 
 ## 第一次使用
 
-1. 在[正式版下载页](https://github.com/yhy20010618-create/table-clip-img-releases/releases/latest)选择 `TableClipImg.exe`，保存到固定目录后运行。程序沿用早期的文件名，托盘显示为 SnapDeck。
+1. 下载 [SnapDeck.exe](https://github.com/yhy20010618-create/table-clip-img-releases/releases/latest/download/SnapDeck.exe)，保存到固定目录后运行。已安装旧版的用户可以直接使用应用内更新，保留原有设置。旧版专用的兼容包无需另行下载。
 2. 按 **Ctrl + 1** 框选屏幕。按 Enter 复制，Ctrl + S 保存，右键或 Esc 取消。需要截取整个页面时选择滚动截图，在预览里确认拼接结果。
 3. 双击系统托盘图标打开工作台。可修改快捷键，选择浅色、深色或跟随系统，也可单独关闭表格转图、跨机直通等功能。
 
@@ -41,6 +41,7 @@
 - **核对资料**　贴图支持缩放、透明度和再次标注。长截图会在选区旁显示实时预览。
 - **发送表格**　复制支持的网页或办公表格时，SnapDeck 会尝试为剪贴板补充图片，同时保留原有格式。颜色、删除线、合并单元格等效果取决于来源应用提供的数据。
 - **远程办公**　进入受支持的远控窗口后，本机可以让出快捷键。跨机直通借助已有远控剪贴板传递原文件和 PPT 单页，实际效果取决于两端应用和远控设置。
+- **跨机截图**　两端使用 v3.3.19 或更高版本、启用跨机直通时，照常截图和粘贴即可。如果远控丢弃了 PNG，但保留了 SnapDeck 输出的单图富文本和位图，本地端会尝试取回校验通过的原图。若远控只送达已失真的位图，无法无损还原。
 
 > 默认启用剪贴板相关功能。跨机文件可能暂存在磁盘上，日志可能包含文件名。处理敏感资料前，请先阅读[隐私与联网说明](docs/privacy.md)。
 
@@ -55,7 +56,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\restore-webview2
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-输出为 `dist\TableClipImg.exe`。恢复脚本从 NuGet 下载固定版本的 Microsoft WebView2 SDK，并校验压缩包和三个 DLL 的 SHA-256。已有离线包时，可给恢复脚本传入 `-PackagePath` 指向相同版本的 `.nupkg` 文件。
+输出为 `dist\SnapDeck.exe`。恢复脚本从 NuGet 下载固定版本的 Microsoft WebView2 SDK，并校验压缩包和三个 DLL 的 SHA-256。已有离线包时，可给恢复脚本传入 `-PackagePath` 指向相同版本的 `.nupkg` 文件。
 
 自行构建无需私钥。自编译版和正式版使用同一套本机配置、单实例锁和默认更新源。测试修改版前建议使用隔离的 Windows 账户或虚拟机。制作独立发行版时，请更换更新来源、公钥、品牌和数据目录，避免用户混淆。
 

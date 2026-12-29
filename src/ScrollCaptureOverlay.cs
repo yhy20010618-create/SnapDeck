@@ -45,8 +45,7 @@ namespace TableClipImg
 
     /// <summary>
     /// Click-through hollow Apple-blue frame placed 5px OUTSIDE the capture region
-    /// (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE + WDA_EXCLUDEFROMCAPTURE).
-    /// Zero flicker, never blocks scroll wheels, and never leaks border pixels into captured frames.
+    /// A physical window region keeps the capture rectangle out of the compositor.
     /// </summary>
     internal sealed class HollowRegionFrameForm : Form
     {
@@ -62,15 +61,23 @@ namespace TableClipImg
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
-            DoubleBuffered = true;
-
-            BackColor = Color.Magenta;
-            TransparencyKey = Color.Magenta;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.FromArgb(0, 122, 255);
             Bounds = new Rectangle(
                 captureScreenRect.X - BorderPad,
                 captureScreenRect.Y - BorderPad,
                 captureScreenRect.Width + BorderPad * 2,
                 captureScreenRect.Height + BorderPad * 2);
+            // Do not paint a chroma-key surface over the document. A remote desktop
+            // or compositor can sample that surface even when the key is transparent.
+            Region = CreateBorderRegion(captureScreenRect.Size);
+        }
+
+        internal static Region CreateBorderRegion(Size selection)
+        {
+            var r = new Region(new Rectangle(1, 1, selection.Width + 2 * BorderPad - 2, selection.Height + 2 * BorderPad - 2));
+            r.Exclude(new Rectangle(3, 3, selection.Width + 2 * BorderPad - 6, selection.Height + 2 * BorderPad - 6));
+            return r;
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -91,14 +98,6 @@ namespace TableClipImg
             try { Win32Native.SetWindowDisplayAffinity(Handle, Win32Native.WDA_EXCLUDEFROMCAPTURE); } catch { }
         }
 
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.Clear(Color.Magenta);
-            using (Pen p = new Pen(Color.FromArgb(255, 0, 122, 255), 2.2f))
-            {
-                e.Graphics.DrawRectangle(p, 1.5f, 1.5f, Width - 3f, Height - 3f);
-            }
-        }
     }
 
     /// <summary>

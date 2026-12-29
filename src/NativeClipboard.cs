@@ -133,7 +133,7 @@ namespace TableClipImg
         private static readonly HashSet<string> WordProcessorProcesses = SetOf("winword", "wps", "wpsoffice");
 
         private static readonly HashSet<string> TransientOverlayProcesses = SetOf(
-            "tableclipimg", "textinputhost", "imeservice", "doubaoimesettings", "chsimetip",
+            "snapdeck", "tableclipimg", "textinputhost", "imeservice", "doubaoimesettings", "chsimetip",
             "shellexperiencehost", "searchhost", "startmenuexperiencehost", "lockapp", "ctfmon", "dwm");
 
         private static readonly HashSet<string> LocalOfficeProcesses = SetOf(
@@ -1700,26 +1700,81 @@ namespace TableClipImg
             return true;
         }
 
-        public static bool WriteStandaloneImageClipboard(IntPtr hwnd, Bitmap sourceBmp, out uint newSeq)
+        public static bool WriteStandaloneImageClipboard(IntPtr hwnd, Bitmap sourceBmp, out uint newSeq, bool transfer = false)
         {
             newSeq = 0;
             if (sourceBmp == null) return false;
-            byte[] dibBytes;
-            byte[] pngBytes = null;
-            using (Bitmap rgb24 = new Bitmap(sourceBmp.Width, sourceBmp.Height, PixelFormat.Format24bppRgb))
-            {
-                using (Graphics g = Graphics.FromImage(rgb24)) { g.Clear(Color.White); g.DrawImage(sourceBmp, 0, 0, sourceBmp.Width, sourceBmp.Height); }
-                dibBytes = ConvertBitmap24ToDib(rgb24);
-                if ((long)rgb24.Width * rgb24.Height <= 30000000L)
-                {
-                    using (MemoryStream ms = new MemoryStream()) { rgb24.Save(ms, ImageFormat.Png); pngBytes = ms.ToArray(); }
-                }
-            }
-            var entries = new List<ClipboardEntry>(2);
-            entries.Add(new ClipboardEntry { Format = CF_DIB, Data = dibBytes });
+            byte[] dibBytes, pngBytes;
+            ScreenshotTransfer.Encode(sourceBmp, out dibBytes, out pngBytes);
+            var entries = new List<ClipboardEntry>(3);
             if (pngBytes != null && CF_PNG != 0)
                 entries.Add(new ClipboardEntry { Format = CF_PNG, Data = pngBytes });
+            entries.Add(new ClipboardEntry { Format = CF_DIB, Data = dibBytes });
+            if (transfer && CF_RTF != 0)
+            {
+                byte[] rtf = ScreenshotTransfer.PictureRtf(pngBytes);
+                if (rtf != null) entries.Add(new ClipboardEntry { Format = CF_RTF, Data = rtf });
+            }
             return WriteStandalone(hwnd, entries, out newSeq, 0);
+        }
+
+        internal static bool CanReadRemoteScreenshot()
+        {
+            return CF_RTF != 0 && IsClipboardFormatAvailable(CF_RTF) && IsClipboardFormatAvailable(CF_DIB)
+                && !IsClipboardFormatAvailable(CF_PNG) && !IsClipboardFormatAvailable(CF_HDROP)
+                && !IsClipboardFormatAvailable(CF_HTML) && !IsClipboardFormatAvailable(CF_TEXT_HTML)
+                && !IsClipboardFormatAvailable(CF_UNICODETEXT) && !IsClipboardFormatAvailable(CF_TEXT);
+        }
+
+        // Only replace a standalone picture. Preserve unrelated application formats,
+        // delayed file descriptors, and clipboard-history exclusion flags untouched.
+        private static bool OnlyScreenshotFormatsOpen()
+        {
+            if (!CanReadRemoteScreenshot()) return false;
+            uint f = 0;
+            while ((f = Win32Native.EnumClipboardFormats(f)) != 0)
+                if (f != CF_RTF && f != CF_DIB && f != CF_BITMAP && f != CF_DIBV5 && f != CF_PALETTE)
+                    return false;
+            return true;
+        }
+
+        internal static List<ClipboardEntry> ReadRemoteScreenshot(uint seq, IntPtr owner)
+        {
+            if (seq == 0 || owner == IntPtr.Zero || !Win32Native.OpenClipboardRetry(IntPtr.Zero, 3, 5)) return null;
+            byte[] rtf;
+            try
+            {
+                if (GetClipboardSequenceNumber() != seq || Win32Native.GetClipboardOwner() != owner || !OnlyScreenshotFormatsOpen()) return null;
+                rtf = Win32Native.TryReadClipboardHGlobalBytes(CF_RTF, ScreenshotTransfer.MaxRtf);
+            }
+            finally { Win32Native.CloseClipboard(); }
+            byte[] png = ScreenshotTransfer.ReadOriginal(rtf);
+            if (png == null || GetClipboardSequenceNumber() != seq) return null;
+            using (var ms = new MemoryStream(png, false))
+            using (var bmp = new Bitmap(ms))
+            {
+                if (bmp.PixelFormat != PixelFormat.Format24bppRgb) return null;
+                return new List<ClipboardEntry> {
+                    new ClipboardEntry { Format = CF_PNG, Data = png },
+                    new ClipboardEntry { Format = CF_DIB, Data = ConvertBitmap24ToDib(bmp) },
+                    new ClipboardEntry { Format = CF_RTF, Data = rtf }
+                };
+            }
+        }
+
+        internal static bool RestoreRemoteScreenshot(IntPtr hwnd, uint seq, IntPtr owner, List<ClipboardEntry> entries, out uint newSeq)
+        {
+            newSeq = 0;
+            if (seq == 0 || entries == null || !Win32Native.OpenClipboardRetry(hwnd, 3, 2)) return false;
+            try
+            {
+                if (Win32Native.ReplaceOpenClipboard(entries, false,
+                    delegate { return Win32Native.GetClipboardOwner() == owner && OnlyScreenshotFormatsOpen(); },
+                    expectedSequence: seq) != ClipboardWriteStatus.Success) return false;
+                newSeq = GetOwnedSequence(hwnd);
+                return newSeq != 0;
+            }
+            finally { Win32Native.CloseClipboard(); }
         }
 
         public static bool WritePlainTextClipboard(IntPtr hwnd, string text, out uint newSeq, uint expectedSequence = 0)
