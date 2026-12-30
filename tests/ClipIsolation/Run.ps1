@@ -51,6 +51,9 @@ function Export-ProbeSources([string]$project, [string]$ns) {
         'private static bool DetectCloudPcGuestUncached() { return false; } internal static bool IsProcessRunning(string p) { return false; }' +
         $s.Substring($s.IndexOf('public static bool IsRemoteImagePrefetchOwner'))
     Save-Part 'RemoteFilePasteBridge' $s
+    if (Test-Path -LiteralPath (Join-Path $sourceDir 'MappedFileTransfer.cs')) {
+        Save-Part 'MappedFileTransfer' ((Read-Part 'MappedFileTransfer').Replace('using F = TableClipImg.', 'using F = '+$ns+'.'))
+    }
     $ppt = Read-Part 'PptClipboardBridge'
     if ($ScaledPptLimit) {
         $cap = 'MaxPacketBytes = 64 * 1024 * 1024'

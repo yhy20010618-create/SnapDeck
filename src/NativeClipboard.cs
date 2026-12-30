@@ -117,7 +117,7 @@ namespace TableClipImg
             "XML Spreadsheet", "HTML Format", "text/html", "Rich Text Format", "Csv", "Star Embed Source (XML)");
 
         private static readonly HashSet<string> RemoteDesktopOwnerProcesses = SetOf(
-            "elinkvdagent", "elinkclipboard", "elinkclient", "clouddeck", "ctyun", "ctyunclient", "ecloud", "cloudcomputer",
+            "elinkvdagent", "elinkclipboard", "elinkclient", "clouddeck", "ctyun", "ctyunclient", "ecloud", "cloudcomputer", "usmartview_vdi_client",
             "rdpclip", "mstsc", "msrdc", "vmtoolsd", "vmware-tray", "vmware-view", "spice-vdagent",
             "rustdesk", "todesk", "todesk_service", "sunloginclient", "anydesk", "parsec", "moonlight", "teamviewer");
 
@@ -125,7 +125,7 @@ namespace TableClipImg
             "imeservice", "doubaoimesettings", "cbdhsvc");
 
         private static readonly HashSet<string> RemoteForegroundBlocklist = SetOf(
-            "mstsc", "msrdc", "vmware-view", "elinkclient", "clouddeck", "todesk", "sunloginclient", "anydesk",
+            "mstsc", "msrdc", "vmware-view", "elinkclient", "clouddeck", "usmartview_vdi_client", "todesk", "sunloginclient", "anydesk",
             "parsec", "teamviewer", "rustdesk", "ctyun", "ctyunclient", "ecloud", "cloudcomputer", "moonlight");
 
         private static readonly HashSet<string> LocalSheetBlocklist = SetOf("et", "excel", "scalc");
@@ -149,7 +149,7 @@ namespace TableClipImg
             "craft", "xmind", "figma", "photoshop", "illustrator", "mspaint",
             "windowsterminal", "wt", "cmd", "powershell", "pwsh", "conhost", "mintty", "putty",
             "xshell", "mobaxterm", "electerm", "tabby", "alacritty", "wezterm-gui", "explorer",
-            "elinkclient", "clouddeck", "mstsc", "msrdc", "vmware-view", "anydesk", "todesk", "sunloginclient",
+            "elinkclient", "clouddeck", "usmartview_vdi_client", "mstsc", "msrdc", "vmware-view", "anydesk", "todesk", "sunloginclient",
             "parsec", "moonlight", "rustdesk", "ctyun", "ctyunclient", "ecloud", "cloudcomputer", "teamviewer");
 
         private static readonly HashSet<string> DedicatedPureImageProcesses = SetOf(

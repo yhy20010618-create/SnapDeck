@@ -1656,6 +1656,30 @@ namespace TableClipImg
                     fresh.FileResult.Discard();
                 });
             }
+            Test("file channel holds next copy until prior STA actually releases",delegate {
+                W.Owner=Window;
+                using (var entered=new ManualResetEventSlim(false))
+                using (var release=new ManualResetEventSlim(false))
+                {
+                    string work=Path.Combine(root,"sta-serial");
+                    int cancelled=0;
+                    W.Source=FileSource(new byte[8192], chunk=>{ if (chunk==1) {entered.Set(); release.Wait(3000);} });
+                    var first=F.DispatchRemoteVirtualFileStaAsync(false,()=>Volatile.Read(ref cancelled)!=0,null,
+                        4000,3000,work,true,false,true,false,null,W.Seq);
+                    Check(entered.Wait(2000),"first read timed out");
+                    Interlocked.Exchange(ref cancelled,1);
+                    ++W.Seq;
+                    var bytes=Enumerable.Repeat((byte)33,8192).ToArray();
+                    W.Source=FileSource(bytes,null);
+                    var next=F.DispatchRemoteVirtualFileStaAsync(false,null,null,4000,3000,work,true,false,true,false,null,W.Seq);
+                    bool overlapped=next.Wait(150) || W.OleGets!=1;
+                    release.Set();
+                    Check(!overlapped && first.Result.Kind==RemoteVirtualFileKind.Cancelled &&
+                        next.Result.Kind==RemoteVirtualFileKind.MaterializedFiles &&
+                        File.ReadAllBytes(next.Result.FileResult.LocalFilePaths.Single()).SequenceEqual(bytes),"concurrent or stale read");
+                    next.Result.FileResult.Discard();
+                }
+            });
             foreach (string mode in new[]{"owner","sequence","descriptor","pause","medium","twice"})
             {
                 Test("stalled transfer releases the channel and rejects stale data: "+mode, delegate {
@@ -2132,6 +2156,8 @@ namespace TableClipImg
                 string name=F.SanitizeFileName(new string('a',154)+"📄资料.docx");
                 Check(name.EndsWith(".docx") && Encoding.Unicode.GetString(Encoding.Unicode.GetBytes(name))==name,"broken Unicode name");
             });
+            foreach (string mode in new[]{"up","down","retry","bad","late","change","no-peer","truncated","extra","cancel","cutover","same-name","empty","missing-size","traversal","folder","large"})
+                Test("mapped link transfer "+mode,delegate { LinkTransfer(mode); });
             foreach (string mode in new[]{"ok","relock","save","replace","missing","cancel","mixed"})
             Test("recheck whole locked presentation "+mode,delegate {
                 F.SetCloudPcTransferSessionOverrideForTest(true);
@@ -2170,6 +2196,84 @@ namespace TableClipImg
                 }
             });
         }
+        static void LinkTransfer(string mode)
+        {
+            string dir=Directory.CreateDirectory(Path.Combine(root,"mapped-"+mode)).FullName;
+            string stage=Directory.CreateDirectory(Path.Combine(dir,"channel")).FullName;
+            string endpoint=Path.Combine(stage,Guid.NewGuid().ToString("N"));
+            string received=Directory.CreateDirectory(Path.Combine(dir,"received")).FullName;
+            byte[] a=new byte[3*1024*1024+43], b=new byte[mode=="empty"?0:777];
+            new Random(334).NextBytes(a);
+            new Random(336).NextBytes(b);
+            string first=Path.Combine(dir,"材料 (4).bin");
+            string second=Path.Combine(Directory.CreateDirectory(Path.Combine(dir,"other")).FullName,
+                mode=="same-name"?Path.GetFileName(first):"second.txt");
+            File.WriteAllBytes(first,a);
+            File.WriteAllBytes(second,b);
+            var list=new List<RemoteVirtualFileDescriptor>{Desc(Path.GetFileName(first),a.Length),Desc(Path.GetFileName(second),b.Length)};
+            if (mode=="traversal") list[0].RawFileName=@"..\escape.bin";
+            if (mode=="folder") {list[0].Flags=F.FD_ATTRIBUTES;list[0].FileAttributes=F.FILE_ATTRIBUTE_DIRECTORY;}
+            if (mode=="missing-size") list[0].HasFileSize=false;
+            if (mode=="large") list[0].ExpectedSize=F.MaxBatchTotalBytes;
+            if (mode=="no-peer" || mode=="traversal" || mode=="folder" || mode=="missing-size" || mode=="large")
+            {
+                int touched=0;
+                var skip=MappedFileTransfer.Receive(endpoint,false,list,()=>{touched++;return false;},()=>{},received,70);
+                Check(skip==null && !Directory.EnumerateFiles(stage).Any() &&
+                    (mode=="no-peer" || touched==0),"invalid descriptor requested data");
+                return;
+            }
+            bool cloud=mode!="up";
+            int stop=0,changed=0;
+            Func<bool> stale=()=>Volatile.Read(ref stop)!=0;
+            Action tamper=delegate {
+                int pass=changed;
+                if (pass>1 || (pass>0 && mode!="bad")) return;
+                var done=Directory.GetFiles(stage,"*.done"+pass).FirstOrDefault();
+                if (done==null) return;
+                string path=Path.ChangeExtension(done,"data"+pass);
+                if (mode=="cancel") {Interlocked.Exchange(ref stop,1); return;}
+                if (mode=="retry" || mode=="bad" || mode=="change" || mode=="truncated" || mode=="extra")
+                {
+                    using (var data=new FileStream(path,FileMode.Open,FileAccess.Write,FileShare.None))
+                    {
+                        if(mode=="truncated") data.SetLength(data.Length-1);
+                        else if(mode=="extra") data.SetLength(data.Length+1);
+                        else data.WriteByte((byte)(a[0]^1));
+                    }
+                    if(mode=="change") File.WriteAllBytes(second,new byte[b.Length]);
+                    changed++;
+                }
+            };
+            using (var hold=new FileStream(first,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+            {
+                var send=Task.Run(delegate {
+                    if(mode=="late") Thread.Sleep(240);
+                    return MappedFileTransfer.Send(endpoint,cloud,new[]{first,second},stale,2600);
+                });
+                if(mode=="cutover")
+                {
+                    var obsolete=MappedFileTransfer.Receive(endpoint,cloud,list,()=>false,()=>{},received,50);
+                    Check(obsolete==null,"opposite direction consumed");
+                }
+                var got=MappedFileTransfer.Receive(endpoint,!cloud,list,stale,tamper,received,2600);
+                Check(send.Wait(3000),"sender did not exit");
+                if (mode=="bad" || mode=="change" || mode=="cancel")
+                    Check(got!=null && got.Kind==(mode=="cancel"?RemoteVirtualFileKind.Cancelled:RemoteVirtualFileKind.Failed)
+                        && (mode!="bad" || changed==2),"bad data published");
+                else
+                {
+                    Check(send.Result && got!=null && got.Kind==RemoteVirtualFileKind.MaterializedFiles &&
+                        got.FileResult.DirectTicket!=null && got.FileResult.LocalFilePaths.Distinct().Count()==2 &&
+                        File.ReadAllBytes(got.FileResult.LocalFilePaths[0]).SequenceEqual(a) &&
+                        File.ReadAllBytes(got.FileResult.LocalFilePaths[1]).SequenceEqual(b),"wrong file bytes or order");
+                    if (mode=="retry" || mode=="truncated" || mode=="extra") Check(changed==1,"retry not exercised");
+                    got.FileResult.Discard();
+                }
+            }
+            Check(!Directory.GetFileSystemEntries(stage).Any() && !Directory.GetFileSystemEntries(received).Any(),"orphan request or file");
+        }
+
         static string Grid(int rows,int cols)
         {
             var b = new StringBuilder("<table>");

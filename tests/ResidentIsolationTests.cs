@@ -47,6 +47,7 @@ namespace TableClipImg
         internal static float Dpi = 1f;
         internal static uint Sequence { get { return Win32Native.Seq; } set { Win32Native.Seq = value; } }
         internal static bool VirtualFile, Guest;
+        internal static string LinkEndpoint;
         internal static IntPtr FileOwner = new IntPtr(71);
         internal static IntPtr ForegroundHandle = (IntPtr)77;
         internal static ForegroundWindowInfo WindowInfo()

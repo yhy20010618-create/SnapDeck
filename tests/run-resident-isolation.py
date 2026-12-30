@@ -65,6 +65,11 @@ def isolate(name, s):
         s = s.replace('new Bitmap(ww, wh, PixelFormat.Format32bppPArgb)', 'ResidentFakes.Work(ww, wh)')
         if 'ResidentFakes.Work(' not in s:
             raise ValueError('unmocked OCR pixel stage')
+    if name == 'MappedFileTransfer':
+        # Keep the real request/response implementation, but never enumerate VDI volumes.
+        s = body(s, 'internal static string FindHost(', 'return ResidentFakes.LinkEndpoint;')
+        s = body(s, 'static string Endpoint(', 'return ResidentFakes.LinkEndpoint;')
+        s = body(s, 'internal static void Configure(', 'enabled=active; guest=cloud; hostRoot=ResidentFakes.LinkEndpoint; Interlocked.Increment(ref generation);')
     if name == 'NativeClipboard':
         s = s.replace('return GetProcessNameFromWindow(Win32Native.GetClipboardOwner());', 'return ResidentTableTests.Owner;')
         s = s.replace('return GetProcessNameFromWindow(Win32Native.GetForegroundWindow());', 'return ResidentFakes.Foreground;')

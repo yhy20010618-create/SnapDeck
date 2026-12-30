@@ -43,6 +43,7 @@ namespace TableClipImg
         // Equal bytes cannot distinguish transport feedback from a new user copy.
         // Only a paste command may publish this sequence's private snapshot.
         internal bool AwaitPaste;
+        internal string DirectTicket;
         // At least one member had only a declared length and a larger storage allocation.
         public bool UsedDeclaredLength;
         public string SkipReason, Error, BatchDir;
@@ -244,7 +245,7 @@ namespace TableClipImg
                 if (_cloudPcTransferSessionOverrideForTest.HasValue) return _cloudPcTransferSessionOverrideForTest.Value;
                 long now = DateTime.UtcNow.Ticks;
                 if (_lastElinkClientCheckTicks != 0 && (now - _lastElinkClientCheckTicks) < ElinkClientCheckCacheTtlTicks) return _cachedElinkClientRunning;
-                _cachedElinkClientRunning = IsProcessRunning("ElinkClient") || IsProcessRunning("CloudDeck") ||
+                _cachedElinkClientRunning = IsProcessRunning("ElinkClient") || IsProcessRunning("CloudDeck") || IsProcessRunning("uSmartView_VDI_Client") ||
                                             IsProcessRunning("RustDesk") || IsProcessRunning("mstsc");
                 _lastElinkClientCheckTicks = now;
                 return _cachedElinkClientRunning;
@@ -582,7 +583,7 @@ namespace TableClipImg
             return cleaned;
         }
 
-        private static string AllocateUniquePathInBatch(string batchDir, string sanitizedFileName, HashSet<string> usedLowerNames)
+        internal static string AllocateUniquePathInBatch(string batchDir, string sanitizedFileName, HashSet<string> usedLowerNames)
         {
             string candidate = sanitizedFileName;
             if (usedLowerNames.Contains(candidate.ToLowerInvariant()))
@@ -662,7 +663,7 @@ namespace TableClipImg
 
         // A genuine empty text file is valid. A zero-length Office/PDF file cannot
         // contain a document and may be a not-yet-downloaded chat attachment.
-        private static bool EmptyDocument(string name, long size)
+        internal static bool EmptyDocument(string name, long size)
         {
             if (size != 0) return false;
             switch (Path.GetExtension(name).ToLowerInvariant())
@@ -675,7 +676,7 @@ namespace TableClipImg
             }
         }
 
-        private static bool IsLocalWeChatPath(string path)
+        internal static bool IsLocalWeChatPath(string path)
         {
             return !string.IsNullOrEmpty(path) && path.Length >= 3 && path[1] == ':' && path[2] == '\\' &&
                 path.IndexOf(':', 2) < 0 && new DriveInfo(path.Substring(0, 1)).DriveType == DriveType.Fixed;
@@ -862,7 +863,7 @@ namespace TableClipImg
             return !stale();
         }
 
-        private static string CreateBatchDir(string overrideDropRoot)
+        internal static string CreateBatchDir(string overrideDropRoot)
         {
             string dropRoot = string.IsNullOrEmpty(overrideDropRoot) ? GetDropRootDir(true) : overrideDropRoot;
             if (!Directory.Exists(dropRoot)) Directory.CreateDirectory(dropRoot);
@@ -1584,6 +1585,10 @@ namespace TableClipImg
                 bypassOutgoingEchoCheck, checkActiveOutgoingEcho, singleAttemptDescriptorProbe, null);
         }
 
+        // A timeout ends the caller's wait, not an outstanding COM read. The slot
+        // belongs to the STA until it has released every medium and uninitialized OLE.
+        private static readonly SemaphoreSlim FileChannel = new SemaphoreSlim(1,1);
+
         // Keep the original descriptor and medium requirements across a stalled read.
         // Only the current STA touches this state. A second one starts after release.
         private sealed class DispatchAttempts
@@ -1606,9 +1611,28 @@ namespace TableClipImg
             int remaining = maxTotalTimeoutMs;
             while (true)
             {
-                var result = await StartDispatchSta(attempts, allowSameInstancePpt, isCancelled, onSlowTransferNotice,
-                    remaining, chunkStallTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck,
-                    checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence).ConfigureAwait(false);
+                while (!await FileChannel.WaitAsync(50).ConfigureAwait(false))
+                {
+                    if ((isCancelled != null && isCancelled()) || (expectedSequence.HasValue &&
+                        (Win32Native.GetClipboardOwner()!=owner || NativeClipboard.GetClipboardSequenceNumber()!=expectedSequence.Value)))
+                        return CancelDispatch(null);
+                    if (maxTotalTimeoutMs>0 && clock.ElapsedMilliseconds>=maxTotalTimeoutMs)
+                        return new RemoteVirtualFileDispatchResult { Kind=RemoteVirtualFileKind.Failed, Error="batch-total-timeout-queue" };
+                }
+                Task<RemoteVirtualFileDispatchResult> work;
+                bool transferred = false;
+                try
+                {
+                    if (expectedSequence.HasValue && (Win32Native.GetClipboardOwner()!=owner ||
+                        NativeClipboard.GetClipboardSequenceNumber()!=expectedSequence.Value)) return CancelDispatch(null);
+                    if (maxTotalTimeoutMs>0) remaining=Math.Max(1,maxTotalTimeoutMs-(int)clock.ElapsedMilliseconds);
+                    work = StartDispatchSta(attempts, allowSameInstancePpt, isCancelled, onSlowTransferNotice,
+                        remaining, chunkStallTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck,
+                        checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence);
+                    transferred = true;
+                }
+                finally { if (!transferred) FileChannel.Release(); }
+                var result = await work.ConfigureAwait(false);
                 if (result.Kind != RemoteVirtualFileKind.Failed || attempts.Retrying || !expectedSequence.HasValue ||
                     owner == IntPtr.Zero || allowNormalFileMaterialization != true || !checkActiveOutgoingEcho ||
                     maxTotalTimeoutMs <= 0 || result.Error == null ||
@@ -1648,6 +1672,7 @@ namespace TableClipImg
                 try { result = DispatchOnCurrentSta(allowSameInstancePpt, combinedCancel, touch, delegate { Volatile.Write(ref fileTransferStartedFlag, 1); }, maxTotalTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck, checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence, attempts); }
                 catch (Exception ex) { result = new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.Failed, Error = "sta-exception:" + ex.Message }; }
                 finally { if (oleHr >= 0) try { Win32Native.OleUninitialize(); } catch { } }
+                FileChannel.Release();
                 tcs.TrySetResult(result);
             }) { IsBackground = true };
             sta.SetApartmentState(ApartmentState.STA);
@@ -1868,7 +1893,7 @@ namespace TableClipImg
                     string parseErr;
                     List<RemoteVirtualFileDescriptor> descriptors = ParseFileGroupDescriptorW(descBytes, out parseErr);
                     if (descriptors == null || descriptors.Count == 0) return MakeSkip(parseErr ?? "descriptor-parse-failed", null);
-                    if (attempts.Retrying && attempts.Descriptor != null)
+                    if (attempts.Descriptor != null && (attempts.Retrying || expectedSequence.HasValue))
                     {
                         int used = FileGroupHeaderSize + descriptors.Count * FileDescriptorSize;
                         if (attempts.Descriptor.Length < used) return CancelDispatch(null);
@@ -1892,6 +1917,19 @@ namespace TableClipImg
                             if (shouldRetryPpt && attempt + 1 < retryDelays.Length) { lastFail.Error = pkt != null ? pkt.Error : "ppt-retry"; continue; }
                             return new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.PptPacket, PptPacket = pkt, Error = pkt != null ? pkt.Error : null };
                         }
+                    }
+
+                    // The VDI clipboard only supplies the selection. A matched peer
+                    // never needs FileContents, even for Explorer or a locked file.
+                    if (attempt==0 && expectedSequence.HasValue && checkActiveOutgoingEcho && ownerBefore!=IntPtr.Zero)
+                    {
+                        var direct = MappedFileTransfer.TryReceive(descriptors, delegate {
+                            return isCancelled() || NativeClipboard.GetClipboardSequenceNumber()!=seqBefore ||
+                                Win32Native.GetClipboardOwner()!=ownerBefore;
+                        }, onProgress, overrideDropRoot);
+                        if (direct!=null) return direct;
+                        if (isCancelled() || NativeClipboard.GetClipboardSequenceNumber()!=seqBefore ||
+                            Win32Native.GetClipboardOwner()!=ownerBefore) return CancelDispatch(null);
                     }
 
                     // FAST LANE 2: Ordinary files -> Cloud PC Guest eagerly; Local Host only when foreground-gated
@@ -1988,6 +2026,11 @@ namespace TableClipImg
                         };
                     }
                     lastFail.FileResult = matRes;
+                    if (matRes.Error=="office-package-invalid" && checkActiveOutgoingEcho && attempt==0)
+                    {
+                        lastFail.Error = matRes.Error;
+                        continue;
+                    }
                     if (shouldRetryFile && attempt + 1 < retryDelays.Length) { lastFail.Error = matRes.Error; continue; }
                     return new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.Failed, FileResult = matRes, Error = matRes.Error };
                 }
@@ -2125,6 +2168,13 @@ namespace TableClipImg
                     {
                         res.Error = "empty-document";
                         shouldRetry = true;
+                        return res;
+                    }
+                    // Native streams do not carry a sender hash. Check the internal
+                    // package CRC even when a faulty viewer returns the expected size.
+                    if (!hashOnly && !ValidPresentation(destPath, isCancelled))
+                    {
+                        res.Error = "office-package-invalid";
                         return res;
                     }
                     batchWrittenTotal += fileBytesWritten;
@@ -2411,6 +2461,21 @@ namespace TableClipImg
                 return null;
             }
             finally { if (pMem != IntPtr.Zero) Win32Native.GlobalUnlock(hGlobal); }
+        }
+
+        internal static bool ValidPresentation(string path, Func<bool> stale)
+        {
+            if (!string.Equals(Path.GetExtension(path),".pptx",StringComparison.OrdinalIgnoreCase)) return true;
+            try
+            {
+                // Encrypted OOXML uses a compound document. It has no exposed ZIP
+                // members. Leave it opaque and preserve the regular byte checks.
+                using (var file = File.OpenRead(path))
+                using (var reader = new BinaryReader(file))
+                    if (reader.ReadUInt64()==0xe11ab1a1e011cfd0UL) return true;
+                return VerifyPptx(path,stale ?? delegate { return false; });
+            }
+            catch (IOException) { return false; }
         }
 
         // ZipArchive on .NET Framework can inflate damaged same-length members without

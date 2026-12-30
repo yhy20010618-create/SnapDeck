@@ -57,7 +57,10 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
             assert [bytes(f["data"]) for f in files] == [p.read_bytes() for p in paths]
             print(f"PASS Chrome paste {i} ({mode}): {len(paths)} file(s), names and bytes match")
         first, second = Path(temp) / "资料甲.pptx", Path(temp) / "资料乙.docx"
-        first.write_bytes(payload)
+        with zipfile.ZipFile(first, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", b"<Types/>")
+            z.writestr("ppt/presentation.xml", b"<presentation/>")
+            z.writestr("ppt/media/image1.png", payload)
         second.write_bytes(changed)
         for previous, latest in ((first, second), (second, first)):
             subprocess.run([probe, "receive", previous, latest], check=True, timeout=25)
@@ -68,10 +71,6 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
             assert len(files) == 1 and files[0]["name"] == latest.name
             assert bytes(files[0]["data"]) == latest.read_bytes()
             print(f"PASS Chrome paste {i} (guest): only the latest file, name and bytes match")
-        with zipfile.ZipFile(first, "w", compression=zipfile.ZIP_DEFLATED) as z:
-            z.writestr("[Content_Types].xml", b"<Types/>")
-            z.writestr("ppt/presentation.xml", b"<presentation/>")
-            z.writestr("ppt/media/image1.png", payload)
         subprocess.run([probe, "verify", first], check=True, timeout=25)
         page.keyboard.press("Control+v")
         page.wait_for_function("n => window.files.length >= n", arg=i + 1, timeout=8000)
@@ -79,5 +78,12 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         assert len(files) == 1 and files[0]["name"] == first.name
         assert bytes(files[0]["data"]) == first.read_bytes()
         print(f"PASS Chrome paste {i+1} (verified PPTX): name and bytes match")
+        subprocess.run([probe, "link", first], check=True, timeout=25)
+        page.keyboard.press("Control+v")
+        page.wait_for_function("n => window.files.length >= n", arg=i + 2, timeout=8000)
+        files = page.evaluate("() => window.files.at(-1)")
+        assert len(files) == 1 and files[0]["name"] == first.name
+        assert bytes(files[0]["data"]) == first.read_bytes()
+        print(f"PASS Chrome paste {i+2} (link): locked file, broken native stream, correct bytes")
     finally:
         browser.close()

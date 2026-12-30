@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Linq;
 using System.Runtime.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
 using Timer = System.Windows.Forms.Timer;
 
 namespace TableClipImg
@@ -35,6 +36,83 @@ namespace TableClipImg
                 "switch-late", "switch-late-edited", "switch-warning", "switch-stale-warning", "switch-ctrl",
                 "switch-guest-late", "switch-guest-late-paste", "switch-guest-late-edited" })
                 test("F14 file echo " + mode, delegate { Replay(mode); });
+            foreach (string mode in new[]{"link-host","link-guest","link-busy","link-overwrite","link-recopy","link-viewer",
+                "link-send","link-wechat","link-source-cut","link-no-content","link-wrong-size","link-cancel"})
+                test("F15 file link " + mode, delegate { Replay(mode); });
+        }
+
+        static void ReplayLink(string mode,TrayAppContext tray,R.QueueContext pump,Timer file,Timer retry,string root,byte[] bytes)
+        {
+            var endpoint=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"link")).FullName,Guid.NewGuid().ToString("N"));
+            Fake.LinkEndpoint=endpoint;
+            Fake.Guest=mode=="link-guest" || mode=="link-send" || mode=="link-source-cut";
+            Fake.Foreground=mode=="link-viewer"?"uSmartView_VDI_Client":"explorer";
+            F.SetCloudPcTransferSessionOverrideForTest(true);
+            MappedFileTransfer.Configure(true,Fake.Guest,root);
+            try
+            {
+                bytes=Presentation(bytes);
+                string name="演示文稿 (4).pptx";
+                string path=Path.Combine(root,name);
+                File.WriteAllBytes(path,bytes);
+                var d=new RemoteVirtualFileDescriptor{RawFileName=name,HasFileSize=true,ExpectedSize=bytes.Length};
+                W.Owner=Fake.FileOwner;
+                if(mode=="link-send" || mode=="link-wechat" || mode=="link-source-cut")
+                {
+                    Fake.VirtualFile=false;
+                    bool cut=mode=="link-source-cut", chat=mode=="link-wechat";
+                    ResidentTableTests.Owner=chat?"Weixin":"explorer";
+                    W.SetBytesToClipboard(NativeClipboard.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                    W.SetBytesToClipboard(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(cut?2u:1u));
+                    var read=Task.Run(()=>MappedFileTransfer.Receive(endpoint,!Fake.Guest,new List<RemoteVirtualFileDescriptor>{d},
+                        ()=>false,()=>{},root,cut?250:2200));
+                    using(var editor=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+                    {
+                        R.Call(tray,"OnClipboardChanged");
+                        var deadline=DateTime.UtcNow.AddSeconds(4);
+                        while(!read.IsCompleted && DateTime.UtcNow<deadline) pump.TryNext(30);
+                        if(!read.IsCompleted || (cut ? read.Result!=null : read.Result==null ||
+                            !File.ReadAllBytes(read.Result.FileResult.LocalFilePaths.Single()).SequenceEqual(bytes)))
+                            throw new Exception("source did not serve live clipboard");
+                        if(!cut)read.Result.FileResult.Discard();
+                        while(pump.TryNext(200)) {}
+                        if(Fake.DropWriteCalls!=(chat?1:0) || Fake.ToastCount!=0) throw new Exception("redundant source rewrite");
+                    }
+                    return;
+                }
+                ResidentTableTests.Owner=Fake.Guest?"ElinkClipboard":"uSmartView_VDI_Client";
+                int nativeReads=0, count=mode=="link-recopy"?3:1;
+                for(int i=0;i<count;i++)
+                {
+                    W.Reset(); W.Owner=Fake.FileOwner; Fake.VirtualFile=true;
+                    if (i==1) {bytes=Presentation(Enumerable.Repeat((byte)59,14009).ToArray());File.WriteAllBytes(path,bytes);}
+                    d.ExpectedSize=bytes.Length;
+                    var spec=new MockVirtualFileSpec{Descriptor=d,Bytes=new byte[mode=="link-wrong-size"?2*bytes.Length:bytes.Length],
+                        OnStreamChunkRead=n=>Interlocked.Increment(ref nativeReads)};
+                    W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{spec});
+                    if(mode=="link-no-content") spec.Bytes=new byte[0];
+                    if(mode=="link-busy" || mode=="link-overwrite") Fake.DropBusyRemaining=1;
+                    var send=Task.Run(()=>MappedFileTransfer.Send(endpoint,!Fake.Guest,new[]{path},()=>false,2100));
+                    R.Call(tray,"OnClipboardChanged");
+                    R.Call(tray,"OnRemoteVirtualFileDebounceTick",file,EventArgs.Empty);
+                    if(mode=="link-cancel") {++W.Seq;R.Call(tray,"CancelPendingRemoteVirtualFileDispatch");}
+                    while ((uint)R.Field(tray,"_readingFileSeq")!=0) pump.RunNext();
+                    if (mode=="link-overwrite") ++W.Seq;
+                    if (retry.Enabled) R.Call(tray,"OnFileWriteRetryTick",retry,EventArgs.Empty);
+                    if(!send.Wait(3000))throw new Exception("orphan send");
+                    while(pump.TryNext(10)) {}
+                    bool publish=mode!="link-overwrite" && mode!="link-cancel";
+                    if(nativeReads!=0 || Fake.ToastCount!=0 || Fake.DropWriteCalls!=(publish?i+1:0) ||
+                        (publish && !File.ReadAllBytes(Fake.PublishedDropPaths.Single()).SequenceEqual(bytes)))
+                        throw new Exception("native reads="+nativeReads+" notices="+Fake.ToastCount+" writes="+Fake.DropWriteCalls);
+                }
+            }
+            finally
+            {
+                MappedFileTransfer.Configure(false,false,null);
+                F.SetCloudPcTransferSessionOverrideForTest(null);
+                Fake.LinkEndpoint=null;
+            }
         }
 
         static void ReceivePptx(string mode, TrayAppContext tray, R.QueueContext pump, Timer timer,
@@ -86,6 +164,23 @@ namespace TableClipImg
                     " batches="+Directory.GetDirectories(root).Length);
         }
 
+        static byte[] Presentation(byte[] data)
+        {
+            using (var ms=new MemoryStream())
+            {
+                using (var zip=new ZipArchive(ms,ZipArchiveMode.Create,true))
+                {
+                    foreach (var name in new[]{"[Content_Types].xml","ppt/presentation.xml"})
+                    {
+                        var entry=zip.CreateEntry(name);
+                        entry.LastWriteTime=new DateTimeOffset(2020,1,1,0,0,0,TimeSpan.Zero);
+                        using (var s=entry.Open()) s.Write(data,0,data.Length);
+                    }
+                }
+                return ms.ToArray();
+            }
+        }
+
         // Keep one resident and one viewer window alive while the user switches files.
         // The viewer projects paths back as a new virtual copy with a fresh timestamp.
         static void ReplaySwitch(string mode, TrayAppContext tray, R.QueueContext pump,
@@ -93,6 +188,8 @@ namespace TableClipImg
         {
             byte[] b = (byte[])a.Clone();
             b[b.Length-1] ^= 1;
+            a=Presentation(a);
+            b=Presentation(b);
             Action drain = delegate {
                 while ((uint)R.Field(tray,"_readingFileSeq") != 0 || (bool)R.Field(tray,"_speculativeFileInFlight"))
                     pump.RunNext();
@@ -294,6 +391,11 @@ namespace TableClipImg
                 var start = DateTime.UtcNow.AddMinutes(-1);
                 byte[] bytes = new byte[mode == "empty-doc" ? 0 : repeat || wechat ? 87822 : 14009];
                 new Random(3320).NextBytes(bytes);
+                if (mode.StartsWith("link-"))
+                {
+                    ReplayLink(mode,tray,pump,file,retry,root,bytes);
+                    return;
+                }
                 if (mode.StartsWith("pptx-"))
                 {
                     ReceivePptx(mode,tray,pump,file,cfg,bytes,root);

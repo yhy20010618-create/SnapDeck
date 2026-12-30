@@ -7,6 +7,8 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
 using System.Windows.Forms;
 using TableClipImg;
 
@@ -30,7 +32,8 @@ internal static class BrowserFile
 
     // Keep both the sender HWND and receiving tray alive across A -> B. Exercise
     // the real Windows virtual-file/HDROP path, without starting the desktop app.
-    static void ReceivePair(string[] paths, object tray, ClipboardListenerWindow source, ClipboardListenerWindow output, bool verify)
+    static void ReceivePair(string[] paths, object tray, ClipboardListenerWindow source, ClipboardListenerWindow output,
+        bool verify, bool direct)
     {
         const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
         var type = typeof(TrayAppContext);
@@ -51,11 +54,30 @@ internal static class BrowserFile
                 {
                     Require((bool)Native("EmptyClipboard"), "clear synthetic source");
                     Set(PptClipboardBridge.CF_FILEDESCRIPTORW, RemoteFilePasteBridge.BuildFileGroupDescriptorW(new[] { d }));
-                    Set(PptClipboardBridge.CF_FILECONTENTS, data);
+                    Set(PptClipboardBridge.CF_FILECONTENTS, direct ? new byte[data.Length*2] : data);
                 }
                 finally { Native("CloseClipboard"); }
                 uint seq = NativeClipboard.GetClipboardSequenceNumber();
-                if (verify)
+                if (direct)
+                {
+                    // Deliberately broken native stream. Copy an open source via the actual
+                    // link protocol, publish through the production tray and paste in Chrome.
+                    var link=type.Assembly.GetType("TableClipImg.MappedFileTransfer",true);
+                    const BindingFlags methods=BindingFlags.NonPublic|BindingFlags.Static;
+                    var endpoint=Path.Combine(Path.GetDirectoryName(path),Guid.NewGuid().ToString("N"));
+                    Func<bool> stop=()=>false;
+                    using (var editor=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+                    {
+                        var send=Task.Run(()=>(bool)link.GetMethod("Send",methods).Invoke(null,
+                            new object[]{endpoint,true,new[]{path},stop,2500}));
+                        var batch=(RemoteVirtualFileDispatchResult)link.GetMethod("Receive",methods).Invoke(null,
+                            new object[]{endpoint,false,new List<RemoteVirtualFileDescriptor>{d},stop,(Action)(()=>{}),null,2500});
+                        Require(send.Result && batch!=null && batch.Kind==RemoteVirtualFileKind.MaterializedFiles,"link read");
+                        type.GetMethod("CompleteRemoteVirtualFileDispatch",flags).Invoke(tray,
+                            new object[]{batch,seq,0L,false,false,false,DateTime.UtcNow,Stopwatch.StartNew(),false,null});
+                    }
+                }
+                else if (verify)
                 {
                     var field = type.GetField("_hostFileCoordinator", flags);
                     var coordinator = FormatterServices.GetUninitializedObject(field.FieldType);
@@ -104,9 +126,9 @@ internal static class BrowserFile
             var tray = FormatterServices.GetUninitializedObject(type);
             type.GetField("_settings", flags).SetValue(tray, new AppSettings { Enabled = true, PptBridgeEnabled = true });
             type.GetField("_listener", flags).SetValue(tray, output);
-            if (args[0]=="receive" || args[0]=="verify")
+            if (args[0]=="receive" || args[0]=="verify" || args[0]=="link")
             {
-                ReceivePair(paths, tray, source, output, args[0]=="verify");
+                ReceivePair(paths, tray, source, output, args[0]=="verify", args[0]=="link");
                 return 0;
             }
             Require((bool)Native("OpenClipboardRetry", source.Handle, 10, 10), "open");
