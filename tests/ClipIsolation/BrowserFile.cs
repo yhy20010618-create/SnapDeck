@@ -106,7 +106,7 @@ internal static class BrowserFile
         Console.WriteLine("PASS Windows virtual files in one guest session: " + paths.Length);
     }
 
-    static void WirePaste(string path,object receiver,ClipboardListenerWindow source,ClipboardListenerWindow output)
+    static void WirePaste(string path,byte[] original,object receiver,ClipboardListenerWindow source,ClipboardListenerWindow output)
     {
         const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Instance;
         var type=typeof(TrayAppContext);
@@ -160,7 +160,9 @@ internal static class BrowserFile
             { Application.DoEvents();Thread.Sleep(3); }
             Require((IntPtr)Native("GetClipboardOwner")==output.Handle,"wire never reached Windows clipboard");
             var landed=Clipboard.GetFileDropList().Cast<string>().Single();
-            Require(landed!=path && File.ReadAllBytes(landed).SequenceEqual(File.ReadAllBytes(path)),"wire bytes");
+            // Keep the editor's write handle open. ReadAllBytes on the original
+            // would request FileShare.Read and conflict with that handle.
+            Require(landed!=path && File.ReadAllBytes(landed).SequenceEqual(original),"wire bytes");
         }
     }
 
@@ -186,7 +188,7 @@ internal static class BrowserFile
             type.GetField("_listener", flags).SetValue(tray, output);
             if (args[0]=="wire")
             {
-                WirePaste(path,tray,source,output);
+                WirePaste(path,bytes,tray,source,output);
                 return 0;
             }
             if (args[0]=="receive" || args[0]=="verify" || args[0]=="link")
