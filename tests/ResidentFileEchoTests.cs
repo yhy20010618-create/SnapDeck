@@ -24,8 +24,173 @@ namespace TableClipImg
                 "wechat-drop", "wechat-cut", "wechat-preview", "wechat-change", "wechat-busy", "wechat-delayed", "wechat-image",
                 "wechat-mixed", "wechat-mismatch", "wechat-pair", "wechat-wrong-bytes", "wechat-virtual-cut",
                 "recopy-retarget", "recopy-held", "recopy-busy", "locked-busy", "locked-change",
-                "wechat-startup", "wechat-startup-stream", "wechat-startup-cut" })
+                "wechat-startup", "wechat-startup-stream", "wechat-startup-cut",
+                "switch-host", "switch-edited", "switch-paste", "switch-expired", "switch-guest",
+                "switch-before-notify", "switch-stall", "switch-slow", "switch-rejected",
+                "switch-late", "switch-late-edited", "switch-warning", "switch-stale-warning", "switch-ctrl",
+                "switch-guest-late", "switch-guest-late-paste", "switch-guest-late-edited" })
                 test("F14 file echo " + mode, delegate { Replay(mode); });
+        }
+
+        // Keep one resident and one viewer window alive while the user switches files.
+        // The viewer projects paths back as a new virtual copy with a fresh timestamp.
+        static void ReplaySwitch(string mode, TrayAppContext tray, R.QueueContext pump,
+            LocalHostRemoteFileCoordinator coordinator, Timer timer, byte[] a, string root)
+        {
+            byte[] b = (byte[])a.Clone();
+            b[b.Length-1] ^= 1;
+            Action drain = delegate {
+                while ((uint)R.Field(tray,"_readingFileSeq") != 0 || (bool)R.Field(tray,"_speculativeFileInFlight"))
+                    pump.RunNext();
+                while (pump.TryNext(0)) {}
+            };
+            Action<string,byte[]> send = (name,bytes) => {
+                W.Reset();
+                W.Owner = Fake.FileOwner;
+                Fake.VirtualFile = false;
+                ResidentTableTests.Owner = "Weixin";
+                string path = Path.Combine(root,name);
+                File.WriteAllBytes(path,bytes);
+                W.SetBytesToClipboard(NativeClipboard.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                R.Call(tray,"OnClipboardChanged");
+                drain();
+            };
+            int starts = 0;
+            Action<string,byte[]> receive = (name,bytes) => {
+                W.Reset();
+                W.Owner = Fake.FileOwner;
+                Fake.VirtualFile = true;
+                ResidentTableTests.Owner = Fake.Guest ? "ElinkClipboard" : "CloudDeck";
+                var spec = new MockVirtualFileSpec { Bytes=bytes, StreamMaxChunk=4096,
+                    Descriptor=new RemoteVirtualFileDescriptor { RawFileName=name, HasFileSize=true,
+                        ExpectedSize=bytes.Length, HasWriteTime=true, WriteTimeUtc=DateTime.UtcNow.AddSeconds(32 + Fake.DropWriteCalls) } };
+                if (mode=="switch-stall" && name=="B.docx")
+                    spec.OnStreamChunkRead = k => { if (k==1 && Interlocked.Increment(ref starts)==1) Thread.Sleep(380); };
+                if (mode=="switch-slow")
+                    spec.OnStreamChunkRead = k => { if (k==1) Thread.Sleep(F.SlowNoticeThresholdMs + 200); };
+                W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{spec});
+                R.Call(tray,"OnClipboardChanged");
+                if (!timer.Enabled) throw new Exception("missing debounce");
+                if (mode=="switch-before-notify") return;
+                R.Call(tray,"OnRemoteVirtualFileDebounceTick",timer,EventArgs.Empty);
+                drain();
+                if (!Fake.Guest) { coordinator.OnDwellTimerElapsed(); drain(); }
+            };
+            Action<int,string,byte[]> expect = (writes,name,bytes) => {
+                var paths = Fake.PublishedDropPaths;
+                if (Fake.DropWriteCalls!=writes || Fake.DropEmptyCalls!=writes || paths==null ||
+                    Path.GetFileName(paths.Single())!=name || !File.ReadAllBytes(paths.Single()).SequenceEqual(bytes))
+                    throw new Exception("expected " + name + " writes=" + writes + " actual=" + Fake.DropWriteCalls +
+                        " last=" + (paths==null ? "-" : Path.GetFileName(paths.Single())));
+            };
+            try
+            {
+                if (mode=="switch-before-notify")
+                {
+                    receive("A.pptx",a);
+                    W.Reset();
+                    W.Owner=Fake.FileOwner;
+                    ResidentTableTests.Owner="Weixin";
+                    W.SetBytesToClipboard(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(2u));
+                    W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{
+                        new MockVirtualFileSpec { Bytes=b, Descriptor=new RemoteVirtualFileDescriptor {
+                            RawFileName="B.docx", HasFileSize=true, ExpectedSize=b.Length } } });
+                    R.Call(tray,"OnRemoteVirtualFileDebounceTick",timer,EventArgs.Empty);
+                    if (timer.Enabled) R.Call(tray,"OnRemoteVirtualFileDebounceTick",timer,EventArgs.Empty);
+                    drain();
+                    if (Fake.DispatchCalls!=0 || Fake.DropWriteCalls!=0) throw new Exception("old timer bypassed WeChat cut");
+                    return;
+                }
+                if (mode=="switch-slow" || mode=="switch-rejected" || mode=="switch-warning" || mode=="switch-stale-warning")
+                {
+                    receive("A.pptx",mode=="switch-slow" ? a : new byte[0]);
+                    if (Fake.ToastCount!=0) throw new Exception("passive HUD count=" + Fake.ToastCount);
+                    if (mode.EndsWith("warning"))
+                    {
+                        if (mode=="switch-stale-warning") receive("B.docx",b);
+                        R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                        R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                        if (Fake.ToastCount != (mode=="switch-warning" ? 1 : 0))
+                            throw new Exception("wrong warning count=" + Fake.ToastCount);
+                    }
+                    return;
+                }
+                if (mode.StartsWith("switch-guest") || mode=="switch-stall")
+                {
+                    if (mode=="switch-stall")
+                        Fake.OnDispatchVirtualFile=(ppt,cancel,slow,total,stall,unused,allow,bypass,active,single,paths,seq) =>
+                            F.DispatchRemoteVirtualFileStaAsync(ppt,cancel,slow,5000,150,root,allow,bypass,active,single,paths,seq);
+                    Fake.Foreground="explorer";
+                    receive("A.pptx",a);
+                    expect(1,"A.pptx",a);
+                    receive("A.pptx",a);
+                    expect(1,"A.pptx",a);
+                    receive("B.docx",b);
+                    R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                    drain();
+                    expect(2,"B.docx",b);
+                    if (mode=="switch-stall" && starts!=2) throw new Exception("retry count=" + starts);
+                    if (mode.StartsWith("switch-guest-late"))
+                    {
+                        receive("A.pptx",mode.EndsWith("edited") ? b : a);
+                        if (mode.EndsWith("edited")) expect(3,"A.pptx",b);
+                        else
+                        {
+                            expect(2,"B.docx",b);
+                            if (mode.EndsWith("paste"))
+                            {
+                                R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                                expect(3,"A.pptx",a);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    Fake.Guest=false;
+                    Fake.Foreground="Weixin";
+                    send("A.pptx",a);
+                    expect(1,"A.pptx",a);
+                    if (mode.StartsWith("switch-late"))
+                    {
+                        send("B.docx",b);
+                        expect(2,"B.docx",b);
+                        receive("A.pptx",mode=="switch-late" ? a : b);
+                        if (mode=="switch-late") expect(2,"B.docx",b);
+                        else expect(3,"A.pptx",b);
+                        if (Fake.ToastCount!=0) throw new Exception("passive HUD");
+                        return;
+                    }
+                    receive("A.pptx",mode=="switch-edited" ? b : a);
+                    if (mode=="switch-edited") expect(2,"A.pptx",b);
+                    else
+                    {
+                        expect(1,"A.pptx",a);
+                        if (mode=="switch-paste" || mode=="switch-expired")
+                        {
+                            if (mode=="switch-expired")
+                            {
+                                R.Put(tray,"_stagedFileUtcTicks",DateTime.UtcNow.AddMinutes(-1).Ticks);
+                                R.Call(tray,"TryStartSpeculativePrefetch");
+                                drain();
+                            }
+                            R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                            drain();
+                            expect(2,"A.pptx",a);
+                        }
+                        else
+                        {
+                            if (mode=="switch-ctrl") R.Call(tray,"TryStartSpeculativePrefetch");
+                            send("B.docx",b);
+                            expect(2,"B.docx",b);
+                            R.Call(tray,"OnPasteIntentDetected",PasteIntentKind.PasteChord);
+                            expect(2,"B.docx",b);
+                        }
+                    }
+                }
+                if (Fake.ToastCount!=0) throw new Exception("unexpected HUD count=" + Fake.ToastCount);
+            }
+            finally { R.Call(tray,"DiscardStagedOnly"); }
         }
 
         static void Replay(string mode)
@@ -75,6 +240,11 @@ namespace TableClipImg
                 var start = DateTime.UtcNow.AddMinutes(-1);
                 byte[] bytes = new byte[mode == "empty-doc" ? 0 : repeat || wechat ? 87822 : 14009];
                 new Random(3320).NextBytes(bytes);
+                if (mode.StartsWith("switch-"))
+                {
+                    ReplaySwitch(mode, tray, pump, coordinator, file, bytes, root);
+                    return;
+                }
                 if (mode.StartsWith("locked-"))
                 {
                     string path = Path.Combine(root,"locked.docx");
@@ -228,7 +398,7 @@ namespace TableClipImg
                 }
                 if (repeat && mode != "recopy-before-read")
                 {
-                    if (Fake.DropWriteCalls != 1 || Fake.ToastCount != (mode=="recopy-retarget" ? 2 : 1)) throw new Exception("passive echo republished");
+                    if (Fake.DropWriteCalls != 1 || Fake.ToastCount != (mode=="recopy-retarget" ? 1 : 0)) throw new Exception("passive echo republished");
                     if (mode == "recopy-stale") { W.Reset(); Fake.VirtualFile = false; R.Call(tray, "OnClipboardChanged"); }
                     if (mode == "recopy-held")
                     {
@@ -283,9 +453,9 @@ namespace TableClipImg
                 string counts = string.Format("arrivals={0} writes={1} notices={2} retained={3}",
                     Fake.DispatchCalls, Fake.DropWriteCalls, Fake.ToastCount, kept);
                 Console.WriteLine("F14 " + mode + " " + counts);
-                int notices = mode == "recopy-before-read" ? 3 : mode=="recopy-retarget" ? 2 : wechat ? 0 : 1;
+                int notices = mode == "recopy-before-read" ? 2 : mode=="recopy-retarget" ? 1 : 0;
                 if (Fake.DispatchCalls != (host ? 2 * arrivals : arrivals) || Fake.DropEmptyCalls != expected || Fake.DropWriteCalls != expected ||
-                    Fake.ToastCount != (repeat || wechat || bytes.Length == 0 ? notices : expected) || kept != expected ||
+                    Fake.ToastCount != notices || kept != expected ||
                     (expected != 0 && (Fake.PublishedDropPaths == null ||
                     !File.ReadAllBytes(Fake.PublishedDropPaths.Single()).SequenceEqual(bytes))))
                     throw new Exception(counts);

@@ -989,7 +989,7 @@ namespace TableClipImg
                     if (string.IsNullOrEmpty(noticeText) || noticeText.IndexOf("100MB", StringComparison.Ordinal) < 0)
                         failures.Add("FAIL_5B_Over100MbNoticeEmpty");
 
-                    // Deferred notice: 0 spam in ElinkClient/explorer, fires ONCE on Weixin dwell!
+                    // Focus and dwell stay silent. A file warning belongs to a paste.
                     string fg5 = "explorer.exe";
                     int noticeCount = 0; string lastNotice = "";
                     var coord5 = new LocalHostRemoteFileCoordinator(
@@ -1004,6 +1004,9 @@ namespace TableClipImg
                     coord5.OnDwellTimerElapsed();
                     coord5.OnForegroundChanged("chrome.exe");
                     coord5.OnDwellTimerElapsed();
+                    if (noticeCount != 0) failures.Add("FAIL_5D_Over100MbSpammedOnFocus");
+                    coord5.OnPasteIntentInTarget();
+                    coord5.OnPasteIntentInTarget();
                     if (noticeCount != 1 || lastNotice != noticeText)
                         failures.Add("FAIL_5D_Over100MbNoticeCountWrong(" + noticeCount + ")");
 
@@ -1013,7 +1016,7 @@ namespace TableClipImg
                             failures.Add("FAIL_5E_FileManagerPassthroughBroken:" + fm);
 
                     if (failures.Count == sub5Start)
-                        details.Add("SUB5_OK over100MbCap=100MB noticeInExplorer=0 noticeInWeixin=1_once fileMgrPassthrough=OK");
+                        details.Add("SUB5_OK over100MbCap=100MB dwellNotices=0 pasteNotices=1 fileMgrPassthrough=OK");
                     else
                         details.Add("SUB5_FAIL count=" + (failures.Count - sub5Start));
 

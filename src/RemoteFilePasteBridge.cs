@@ -185,9 +185,11 @@ namespace TableClipImg
         private sealed class FileBatchFingerprint { public DateTime RecordedUtc; public List<FileFingerprintItem> SortedItems; }
         private static readonly object EchoLock = new object(), GuestDetectLock = new object(), TransferSessionLock = new object();
         private static readonly List<FileBatchFingerprint> RecentOutgoingFingerprints = new List<FileBatchFingerprint>();
+        // A viewer may deliver the previous WeChat file after the next copy. Only
+        // fingerprints of completed snapshots belong here, never paths or file bytes.
+        private static readonly List<FileBatchFingerprint> WeChatSent = new List<FileBatchFingerprint>();
         private static readonly List<FileBatchFingerprint> RecentMaterializedFingerprints = new List<FileBatchFingerprint>();
         private static FileBatchFingerprint _activeOutgoingFingerprint;
-        private static FileBatchFingerprint _activeMaterializedFingerprint;
         private static LocalOutgoingPathBatch _recentOutgoingLocalPaths;
 
         private static bool? _cloudPcGuestOverrideForTest, _cloudPcTransferSessionOverrideForTest;
@@ -1212,12 +1214,19 @@ namespace TableClipImg
             lock (EchoLock) { _activeOutgoingFingerprint = activeFp; }
         }
 
+        internal static void RecordWeChatOutgoingFiles(IList<FileFingerprintItem> items, DateTime? nowUtc = null)
+        {
+            if (items == null || items.Count == 0) return;
+            DateTime ts = nowUtc ?? DateTime.UtcNow;
+            RecordLocalOutgoingFiles(items, ts);
+            AddFingerprint(WeChatSent, items, ts, ActiveOutgoingEchoTtl);
+        }
+
         public static void ClearActiveOutgoingBatch()
         {
             lock (EchoLock)
             {
                 _activeOutgoingFingerprint = null;
-                _activeMaterializedFingerprint = null;
                 _recentOutgoingLocalPaths = null;
                 RecentMaterializedFingerprints.Clear();
             }
@@ -1248,9 +1257,7 @@ namespace TableClipImg
                     ContentSha256 = sha
                 });
             }
-            AddFingerprint(RecentMaterializedFingerprints, items, ts, MaterializedDedupTtl);
-            var activeMat = new FileBatchFingerprint { RecordedUtc = ts, SortedItems = SortFingerprintItems(items) };
-            lock (EchoLock) { _activeMaterializedFingerprint = activeMat; }
+            AddFingerprint(RecentMaterializedFingerprints, items, ts, ActiveMaterializedEchoTtl);
         }
 
         private static void AddFingerprint(List<FileBatchFingerprint> list, IList<FileFingerprintItem> items, DateTime ts, TimeSpan ttl)
@@ -1274,11 +1281,9 @@ namespace TableClipImg
         /// <summary>
         /// Checks whether an incoming remote virtual file batch is an echo/duplicate:
         /// - RecentOutgoingFingerprints (12s TTL) catches fast Elink bounces;
-        /// - ActiveOutgoingEcho (3m TTL, opt-in via checkActiveOutgoingEcho on Cloud PC Guest) catches delayed
-        ///   bounces when user waits >12s before switching to Local WeChat and triggering local on-demand CF_HDROP
-        ///   materialization, while immediately clearing as soon as any unrelated clipboard copy happens;
-        /// - bypassOutgoingEchoCheck (used by Local Host on-demand target materialization) still enforces 8s
-        ///   RecentMaterializedFingerprints dedup while allowing recovery when Elink overwrote Local PC's CF_HDROP.
+        /// - Both tray receivers check delayed returns, including the last eight WeChat
+        ///   snapshots for up to three minutes. Only verified bytes defer publication.
+        /// - Local WeChat stream extraction bypasses outgoing checks.
         /// </summary>
         public static bool ShouldSuppressEcho(
             IList<RemoteVirtualFileDescriptor> descriptors,
@@ -1372,6 +1377,18 @@ namespace TableClipImg
             {
                 if (!bypassOutgoingEchoCheck)
                 {
+                    if (checkActiveOutgoingEcho && WeChatSent.Count != 0)
+                    {
+                        PruneExpiredLocked(WeChatSent, ts, ActiveOutgoingEchoTtl);
+                        foreach (var sent in WeChatSent)
+                        {
+                            // Returned copies acquire a new timestamp on every hop.
+                            // A positive content match still permits explicit paste.
+                            if (!FingerprintsMatch(sorted, sent.SortedItems, incomingHasContentHashes, true)) continue;
+                            if (incomingHasContentHashes) { reason = "wechat-outgoing-echo"; return true; }
+                            deferredReason = "wechat-outgoing-echo";
+                        }
+                    }
                     PruneExpiredLocked(RecentOutgoingFingerprints, ts, OutgoingEchoTtl);
                     for (int i = RecentOutgoingFingerprints.Count - 1; i >= 0; i--)
                     {
@@ -1396,28 +1413,25 @@ namespace TableClipImg
                         }
                     }
                 }
-                PruneExpiredLocked(RecentMaterializedFingerprints, ts, MaterializedDedupTtl);
+                // A viewer can return A.pptx after B.docx, with another write time.
+                // Only the newest version for each selection of names may ignore
+                // time drift. Preserve deliberate edits/reverts of a single file.
+                PruneExpiredLocked(RecentMaterializedFingerprints, ts, ActiveMaterializedEchoTtl);
+                bool findLatest = checkActiveOutgoingEcho && !bypassOutgoingEchoCheck;
                 for (int i = RecentMaterializedFingerprints.Count - 1; i >= 0; i--)
                 {
-                    if (FingerprintsMatch(sorted, RecentMaterializedFingerprints[i].SortedItems, incomingHasContentHashes,
-                        i == RecentMaterializedFingerprints.Count - 1))
-                    {
-                        if (!incomingHasContentHashes && (checkActiveOutgoingEcho || BatchNeedsContentCheck(RecentMaterializedFingerprints[i].SortedItems)))
-                        { if (deferredReason == null) deferredReason = "recent-materialized-dedup"; continue; }
-                        reason = "recent-materialized-dedup"; return true;
-                    }
-                }
-
-                if (checkActiveOutgoingEcho && !bypassOutgoingEchoCheck && _activeMaterializedFingerprint != null)
-                {
-                    TimeSpan age = ts - _activeMaterializedFingerprint.RecordedUtc;
-                    if (age < TimeSpan.Zero || age > ActiveMaterializedEchoTtl) _activeMaterializedFingerprint = null;
-                    else if (FingerprintsMatch(sorted, _activeMaterializedFingerprint.SortedItems, incomingHasContentHashes, true))
-                    {
-                        if (!incomingHasContentHashes && (checkActiveOutgoingEcho || BatchNeedsContentCheck(_activeMaterializedFingerprint.SortedItems)))
-                        { if (deferredReason == null) deferredReason = "active-materialized-echo"; }
-                        else { reason = "active-materialized-echo"; return true; }
-                    }
+                    var batch = RecentMaterializedFingerprints[i];
+                    bool latest = findLatest && SameFileNames(sorted, batch.SortedItems);
+                    if (latest) findLatest = false;
+                    bool recent = ts - batch.RecordedUtc <= MaterializedDedupTtl;
+                    if (!recent && !latest) continue;
+                    if (!FingerprintsMatch(sorted, batch.SortedItems, incomingHasContentHashes,
+                        latest || i == RecentMaterializedFingerprints.Count - 1)) continue;
+                    string match = recent ? "recent-materialized-dedup" : "active-materialized-echo";
+                    if (!incomingHasContentHashes && (checkActiveOutgoingEcho || BatchNeedsContentCheck(batch.SortedItems)))
+                    { if (deferredReason == null) deferredReason = match; continue; }
+                    reason = match;
+                    return true;
                 }
             }
             if (deferredReason != null)
@@ -1437,7 +1451,15 @@ namespace TableClipImg
             return false;
         }
 
-        public static void ResetEchoTrackingForTest() { lock (EchoLock) { RecentOutgoingFingerprints.Clear(); RecentMaterializedFingerprints.Clear(); _activeOutgoingFingerprint = null; _activeMaterializedFingerprint = null; _recentOutgoingLocalPaths = null; } }
+        public static void ResetEchoTrackingForTest() { lock (EchoLock) { RecentOutgoingFingerprints.Clear(); WeChatSent.Clear(); RecentMaterializedFingerprints.Clear(); _activeOutgoingFingerprint = null; _recentOutgoingLocalPaths = null; } }
+
+        private static bool SameFileNames(List<FileFingerprintItem> a, List<FileFingerprintItem> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; ++i)
+                if (!string.Equals(a[i].FileName, b[i].FileName, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
 
         private static List<FileFingerprintItem> SortFingerprintItems(IList<FileFingerprintItem> items)
         {
@@ -1503,13 +1525,57 @@ namespace TableClipImg
                 bypassOutgoingEchoCheck, checkActiveOutgoingEcho, singleAttemptDescriptorProbe, null);
         }
 
-        internal static Task<RemoteVirtualFileDispatchResult> DispatchRemoteVirtualFileStaAsync(
+        // Keep the original descriptor and medium requirements across a stalled read.
+        // Only the current STA touches this state. A second one starts after release.
+        private sealed class DispatchAttempts
+        {
+            internal readonly HashSet<int> RequiredStreams = new HashSet<int>();
+            internal byte[] Descriptor;
+            internal Task Released;
+            internal bool Retrying;
+        }
+
+        internal static async Task<RemoteVirtualFileDispatchResult> DispatchRemoteVirtualFileStaAsync(
             bool allowSameInstancePpt, Func<bool> isCancelled, Action onSlowTransferNotice,
             int maxTotalTimeoutMs, int chunkStallTimeoutMs, string overrideDropRoot, bool? allowNormalFileMaterialization,
             bool bypassOutgoingEchoCheck, bool checkActiveOutgoingEcho, bool singleAttemptDescriptorProbe,
             IList<LocalOutgoingPathExpectation> localBounceCandidates, uint? expectedSequence = null)
         {
-            var tcs = new TaskCompletionSource<RemoteVirtualFileDispatchResult>();
+            var attempts = new DispatchAttempts();
+            var clock = Stopwatch.StartNew();
+            IntPtr owner = expectedSequence.HasValue ? Win32Native.GetClipboardOwner() : IntPtr.Zero;
+            int remaining = maxTotalTimeoutMs;
+            while (true)
+            {
+                var result = await StartDispatchSta(attempts, allowSameInstancePpt, isCancelled, onSlowTransferNotice,
+                    remaining, chunkStallTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck,
+                    checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence).ConfigureAwait(false);
+                if (result.Kind != RemoteVirtualFileKind.Failed || attempts.Retrying || !expectedSequence.HasValue ||
+                    owner == IntPtr.Zero || allowNormalFileMaterialization != true || !checkActiveOutgoingEcho ||
+                    maxTotalTimeoutMs <= 0 || result.Error == null ||
+                    !result.Error.StartsWith("chunk-stall-timeout-", StringComparison.Ordinal)) return result;
+
+                // Elink has a single file channel. Never compete with its outstanding
+                // GetData/Read, or let an old attempt publish after a new copy.
+                int grace = Math.Min(12000, maxTotalTimeoutMs - (int)clock.ElapsedMilliseconds);
+                if (grace <= 0 || await Task.WhenAny(attempts.Released, Task.Delay(grace)).ConfigureAwait(false) != attempts.Released)
+                    return result;
+                if ((isCancelled != null && isCancelled()) || Win32Native.GetClipboardOwner() != owner ||
+                    NativeClipboard.GetClipboardSequenceNumber() != expectedSequence.Value) return CancelDispatch(null);
+                remaining = maxTotalTimeoutMs - (int)clock.ElapsedMilliseconds;
+                if (remaining <= 0) return result;
+                attempts.Retrying = true;
+            }
+        }
+
+        private static Task<RemoteVirtualFileDispatchResult> StartDispatchSta(
+            DispatchAttempts attempts, bool allowSameInstancePpt, Func<bool> isCancelled, Action onSlowTransferNotice,
+            int maxTotalTimeoutMs, int chunkStallTimeoutMs, string overrideDropRoot, bool? allowNormalFileMaterialization,
+            bool bypassOutgoingEchoCheck, bool checkActiveOutgoingEcho, bool singleAttemptDescriptorProbe,
+            IList<LocalOutgoingPathExpectation> localBounceCandidates, uint? expectedSequence)
+        {
+            var tcs = new TaskCompletionSource<RemoteVirtualFileDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            attempts.Released = tcs.Task;
             long lastProgressUtcTicks = DateTime.UtcNow.Ticks;
             int localCancelFlag = 0, fileTransferStartedFlag = 0;
 
@@ -1519,9 +1585,11 @@ namespace TableClipImg
             Thread sta = new Thread((ThreadStart)delegate
             {
                 int oleHr = Win32Native.OleInitialize(IntPtr.Zero);
-                try { tcs.TrySetResult(DispatchOnCurrentSta(allowSameInstancePpt, combinedCancel, touch, delegate { Volatile.Write(ref fileTransferStartedFlag, 1); }, maxTotalTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck, checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence)); }
-                catch (Exception ex) { tcs.TrySetResult(new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.Failed, Error = "sta-exception:" + ex.Message }); }
+                RemoteVirtualFileDispatchResult result;
+                try { result = DispatchOnCurrentSta(allowSameInstancePpt, combinedCancel, touch, delegate { Volatile.Write(ref fileTransferStartedFlag, 1); }, maxTotalTimeoutMs, overrideDropRoot, allowNormalFileMaterialization, bypassOutgoingEchoCheck, checkActiveOutgoingEcho, singleAttemptDescriptorProbe, localBounceCandidates, expectedSequence, attempts); }
+                catch (Exception ex) { result = new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.Failed, Error = "sta-exception:" + ex.Message }; }
                 finally { if (oleHr >= 0) try { Win32Native.OleUninitialize(); } catch { } }
+                tcs.TrySetResult(result);
             }) { IsBackground = true };
             sta.SetApartmentState(ApartmentState.STA);
             sta.Start();
@@ -1679,13 +1747,13 @@ namespace TableClipImg
             bool allowSameInstancePpt, Func<bool> isCancelled, Action onProgress, Action onFileTransferStarted,
             int maxTotalTimeoutMs, string overrideDropRoot, bool? allowNormalFileMaterialization,
             bool bypassOutgoingEchoCheck, bool checkActiveOutgoingEcho, bool singleAttemptDescriptorProbe,
-            IList<LocalOutgoingPathExpectation> localBounceCandidates, uint? expectedSequence)
+            IList<LocalOutgoingPathExpectation> localBounceCandidates, uint? expectedSequence, DispatchAttempts attempts)
         {
             Stopwatch sw = Stopwatch.StartNew();
             var lastFail = new RemoteVirtualFileDispatchResult { Kind = RemoteVirtualFileKind.Failed, Error = "dispatch-not-completed" };
             int[] retryDelays = { 0, 15, 45, 100 };
             // A failed stream read must never turn into a successful prefix on retry.
-            var requiredStreams = new HashSet<int>();
+            var requiredStreams = attempts.RequiredStreams;
             bool isPassiveFileMgrProbe = singleAttemptDescriptorProbe && !(allowNormalFileMaterialization ?? IsCloudPcGuestEnvironment());
             uint seqBefore = expectedSequence ?? NativeClipboard.GetClipboardSequenceNumber();
             IntPtr ownerBefore = Win32Native.GetClipboardOwner();
@@ -1741,6 +1809,15 @@ namespace TableClipImg
                     string parseErr;
                     List<RemoteVirtualFileDescriptor> descriptors = ParseFileGroupDescriptorW(descBytes, out parseErr);
                     if (descriptors == null || descriptors.Count == 0) return MakeSkip(parseErr ?? "descriptor-parse-failed", null);
+                    if (attempts.Retrying && attempts.Descriptor != null)
+                    {
+                        int used = FileGroupHeaderSize + descriptors.Count * FileDescriptorSize;
+                        if (attempts.Descriptor.Length < used) return CancelDispatch(null);
+                        for (int i = 0; i < used; i++)
+                            if (attempts.Descriptor[i] != descBytes[i]) return CancelDispatch(null);
+                    }
+                    attempts.Descriptor = descBytes;
+                    if (isCancelled()) return CancelDispatch(null);
 
                     // FAST LANE 1: PPT .tclip packet (bidirectional)
                     if (descriptors.Count == 1)

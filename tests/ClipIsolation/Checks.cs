@@ -1656,6 +1656,65 @@ namespace TableClipImg
                     fresh.FileResult.Discard();
                 });
             }
+            foreach (string mode in new[]{"owner","sequence","descriptor","pause","medium","twice"})
+            {
+                Test("stalled transfer releases the channel and rejects stale data: "+mode, delegate {
+                    W.Owner=Window;
+                    string work=Path.Combine(root,"stalled-"+mode);
+                    int reads=0, cancelled=0, overlap=0, active=0;
+                    var spec=new MockVirtualFileSpec { Descriptor=Desc("B.docx",8192), Bytes=new byte[8192], StreamMaxChunk=4096 };
+                    spec.OnStreamChunkRead=delegate(int chunk) {
+                        if (chunk!=1) return;
+                        if (Interlocked.Increment(ref active)!=1) Interlocked.Increment(ref overlap);
+                        int attempt=Interlocked.Increment(ref reads);
+                        if (attempt==1 || mode=="twice") Thread.Sleep(430);
+                        if (mode=="owner") W.Owner=(IntPtr)991;
+                        if (mode=="sequence") ++W.Seq;
+                        if (mode=="descriptor") spec.Descriptor.RawFileName="C.docx";
+                        if (mode=="pause") Interlocked.Exchange(ref cancelled,1);
+                        if (mode=="medium") spec.UseHGlobal=true;
+                        Interlocked.Decrement(ref active);
+                    };
+                    W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{spec});
+                    var result=F.DispatchRemoteVirtualFileStaAsync(false,()=>Volatile.Read(ref cancelled)!=0,
+                        null,5000,150,work,true,false,true,false,null,W.Seq).Result;
+                    if (mode=="twice")
+                        Check(reads==2 && result.Kind==RemoteVirtualFileKind.Failed && result.Error.StartsWith("chunk-stall-timeout-"),
+                            "stalled channel retry unbounded or not retried: "+reads);
+                    else if (mode=="medium")
+                        Check(W.OleGets==2 && result.Kind==RemoteVirtualFileKind.Failed && result.Error=="istream-unavailable-after-error",
+                            "stream failure downgraded to HGLOBAL");
+                    else Check(reads==1 && result.Kind==RemoteVirtualFileKind.Cancelled,"invalidated attempt retried: "+reads);
+                    Check(SpinWait.SpinUntil(()=> Volatile.Read(ref active)==0 && !Directory.EnumerateDirectories(work).Any(),3000)
+                        && overlap==0 && W.EmptyCalls==0,"overlapping read or stale batch");
+                });
+            }
+            Test("delayed WeChat A behind B needs identical bytes and expires",delegate {
+                DateTime now=DateTime.UtcNow;
+                var a=Desc("A.pptx",20);
+                a.HasWriteTime=true; a.WriteTimeUtc=now.AddSeconds(32);
+                string sha=new string('a',64);
+                foreach (string name in new[]{"A.pptx","B.docx"})
+                    F.RecordWeChatOutgoingFiles(new[]{new FileFingerprintItem { FileName=name, Size=20, HasSize=true,
+                        HasWriteTime=true, WriteTimeUtc=now, ContentSha256=sha }},now);
+                string reason;
+                Func<int,string,bool> match=(age,digest)=>F.ShouldSuppressEchoWithContentHashes(new[]{a},new long[]{20},
+                    new[]{digest},out reason,now.AddSeconds(age),false,true);
+                Check(match(32,sha) && !match(33,null) && !match(34,new string('b',64)) && !match(181,sha),
+                    "blocked edited file or lost late return");
+            });
+            Test("host file warnings are silent until paste and only shown once",delegate {
+                string fgName="explorer"; int notices=0;
+                var coord=new LocalHostRemoteFileCoordinator(()=>true,()=>true,()=>false,()=>W.Seq,()=>true,()=>fgName,
+                    ms=>{},()=>{},()=>{},null,onSkippedNotice:(r,n)=>notices++);
+                coord.RegisterSkippedNotice(W.Seq,"contains-directory","folder",fgName);
+                coord.OnForegroundChanged(fgName="Weixin");
+                coord.OnDwellTimerElapsed();
+                Check(!coord.IsDwelling && notices==0,"foreground change alone prompted");
+                coord.OnPasteIntentInTarget();
+                coord.OnPasteIntentInTarget();
+                Check(notices==1,"lost or duplicate warning");
+            });
             foreach (string mode in new[]{"swap","delete","cancel","success"})
             {
                 Test("verified local echo pins only first attempt: "+mode,delegate {
