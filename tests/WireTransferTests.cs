@@ -77,12 +77,22 @@ namespace TableClipImg
             finally { if (Directory.Exists(drop)) RemoteFilePasteBridge.SafeDeleteDirectory(drop); }
         }
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int GetShortPathName(string path,System.Text.StringBuilder output,int capacity);
         static void Negative(string drop)
         {
             var path=Path.Combine(drop,"test.bin");
             File.WriteAllBytes(path,new byte[128]);
             var id=Guid.NewGuid();
             var src=WireBatch.Describe(id,new[]{path},()=>false);
+            var alias=new System.Text.StringBuilder(4096);
+            int n=GetShortPathName(path,alias,alias.Capacity);
+            Check(n>0 && n<alias.Capacity && string.Equals(WireBatch.Ordinary(alias.ToString()),Path.GetFullPath(path),
+                StringComparison.OrdinalIgnoreCase),"Windows short source accepted");
+            bool traversal=false;
+            try { WireBatch.Ordinary(Path.Combine(drop,@"..\test.bin")); }
+            catch (InvalidDataException) { traversal=true; }
+            Check(traversal,"source traversal rejected");
             var manifest=src.Manifest();
             var data=WireBatch.Packet(WireOp.Data,id,128);
             using (var batch=WireBatch.Begin(id,manifest,drop))

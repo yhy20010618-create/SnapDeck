@@ -9,4 +9,5 @@ $sealed = [Security.Cryptography.ProtectedData]::Protect($raw,$null,[Security.Cr
 $exe = Join-Path $root 'WireTests.exe'
 & (Join-Path $PSScriptRoot '..\build.ps1') -WithTests -OutExePath $exe
 $suite = ([Reflection.Assembly]::LoadFrom($exe)).GetType('TableClipImg.WireTransferTests',$true)
-$suite.GetMethod('Run').Invoke($null,@($root))
+try { $suite.GetMethod('Run').Invoke($null,@($root)) }
+catch { Write-Output $_.Exception.GetBaseException().StackTrace; throw }

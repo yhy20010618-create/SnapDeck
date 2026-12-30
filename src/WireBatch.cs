@@ -44,14 +44,21 @@ namespace TableClipImg
             result.TotalBytes = total;
         }
 
-        internal static void Ordinary(string path)
+        internal static string Ordinary(string path)
         {
-            if (!F.IsLocalWeChatPath(path) || Path.GetFullPath(path)!=path) throw new InvalidDataException();
-            var source = new FileInfo(path);
+            if (!F.IsLocalWeChatPath(path) || path.IndexOf('/')>=0) throw new InvalidDataException();
+            foreach (string part in path.Substring(3).Split('\\'))
+                if (part.Length==0 || part.EndsWith(".") || part.EndsWith(" ")) throw new InvalidDataException();
+            // .NET expands DOS aliases such as USERNA~1. Validate all ancestors
+            // and derive the transmitted leaf name from that same resolved path.
+            string full = Path.GetFullPath(path);
+            if (!F.IsLocalWeChatPath(full)) throw new InvalidDataException();
+            var source = new FileInfo(full);
             if (!source.Exists || (source.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline))!=0)
                 throw new InvalidDataException();
             for (var dir=source.Directory;dir!=null;dir=dir.Parent)
                 if ((dir.Attributes & FileAttributes.ReparsePoint)!=0) throw new InvalidDataException();
+            return full;
         }
 
         internal static WireBatch Describe(Guid id,IList<string> paths,Func<bool> stale)
@@ -62,19 +69,19 @@ namespace TableClipImg
             foreach (var path in paths)
             {
                 if (stale()) throw new OperationCanceledException();
-                Ordinary(path);
-                var file = new FileInfo(path);
+                var file = new FileInfo(Ordinary(path));
                 CheckName(file.Name,file.Length);
                 files.Descriptors.Add(new RemoteVirtualFileDescriptor {RawFileName=file.Name,HasFileSize=true,ExpectedSize=file.Length});
-                files.LocalFilePaths.Add(path);
+                files.LocalFilePaths.Add(file.FullName);
                 files.ActualFileSizes.Add(file.Length);
             }
             Validate(files);
             for (int i=0;i<paths.Count;i++)
             {
                 if (stale()) throw new OperationCanceledException();
-                var digest = F.TryComputeFileSha256Hex(paths[i],files.ActualFileSizes[i]);
-                if (digest==null || new FileInfo(paths[i]).Length!=files.ActualFileSizes[i]) throw new IOException();
+                string path=files.LocalFilePaths[i];
+                var digest = F.TryComputeFileSha256Hex(path,files.ActualFileSizes[i]);
+                if (digest==null || new FileInfo(path).Length!=files.ActualFileSizes[i]) throw new IOException();
                 files.ActualFileSha256s.Add(digest);
             }
             return batch;

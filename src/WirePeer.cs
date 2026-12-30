@@ -214,8 +214,8 @@ namespace TableClipImg
                 for (int i=0;i<item.Paths.Length;i++)
                 {
                     if (stale() || ready.Signal.Task.IsCompleted) break;
-                    WireBatch.Ordinary(item.Paths[i]);
-                    using (var source=new FileStream(item.Paths[i],FileMode.Open,FileAccess.Read,
+                    string path=WireBatch.Ordinary(batch.Files.LocalFilePaths[i]);
+                    using (var source=new FileStream(path,FileMode.Open,FileAccess.Read,
                         FileShare.ReadWrite|FileShare.Delete,WireChannel.Chunk))
                     {
                         long remaining=batch.Files.ActualFileSizes[i];
@@ -243,7 +243,7 @@ namespace TableClipImg
                 // File editors may replace the file while it is being streamed.
                 for (int i=0;i<item.Paths.Length;i++)
                 {
-                    if (stale() || RemoteFilePasteBridge.TryComputeFileSha256Hex(item.Paths[i],
+                    if (stale() || RemoteFilePasteBridge.TryComputeFileSha256Hex(WireBatch.Ordinary(batch.Files.LocalFilePaths[i]),
                         batch.Files.ActualFileSizes[i])!=batch.Files.ActualFileSha256s[i]) return false;
                 }
                 if (stale()) return false;
