@@ -2132,6 +2132,29 @@ namespace TableClipImg
                 string name=F.SanitizeFileName(new string('a',154)+"📄资料.docx");
                 Check(name.EndsWith(".docx") && Encoding.Unicode.GetString(Encoding.Unicode.GetBytes(name))==name,"broken Unicode name");
             });
+            foreach (string mode in new[]{"ok","relock","save","replace","missing","cancel","mixed"})
+            Test("recheck whole locked presentation "+mode,delegate {
+                F.SetCloudPcTransferSessionOverrideForTest(true);
+                string work=Path.Combine(root,"shadow-"+mode), file=Path.Combine(root,"open.pptx");
+                string other=Path.Combine(root,"other.txt");
+                byte[] data=ZipLike(3*1024*1024+43);
+                File.WriteAllBytes(file,data);
+                File.WriteAllText(other,"abc");
+                var paths=new[]{file,other};
+                using (var editor=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+                {
+                    var copy=F.CreateShadowCopiesForLockedFiles(paths,1,null,work);
+                    Check(copy.Created && copy.FinalPaths[1]==other && copy.FinalPaths[0]!=file,"wrong selection");
+                    string snapshot=copy.FinalPaths[0];
+                    if (mode=="save") { editor.WriteByte((byte)(data[0]^1)); editor.Flush(); }
+                    if (mode=="replace") { data[0]^=1; File.WriteAllBytes(snapshot,data); }
+                    if (mode=="missing") File.Delete(snapshot);
+                    if (mode=="mixed") File.WriteAllText(other,"xyz");
+                    using (var busy=mode=="relock"?new FileStream(snapshot,FileMode.Open,FileAccess.ReadWrite,FileShare.Read):null)
+                        Check(F.CanTransferShadow(paths,copy,()=>mode=="cancel")==(mode=="ok"),"unsafe transfer: "+mode);
+                }
+                F.SafeDeleteDirectory(work);
+            });
             Test("shadow cut bypass and cancellation cleans partial batch",delegate {
                 F.SetCloudPcTransferSessionOverrideForTest(true);
                 string work=Path.Combine(root,"shadow"), file=Path.Combine(root,"locked.bin");

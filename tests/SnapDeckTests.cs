@@ -1778,8 +1778,8 @@ namespace TableClipImg
                     Path.GetFileName(UpdateManager.PendingUpdateExePath) != "SnapDeck.exe")
                     failures.Add("FAIL_RenameRollback");
                 Version curVer = UpdateManager.GetCurrentVersion();
-                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 22 || curVer.Revision != 0 ||
-                    UpdateManager.FormatShortVersion(curVer) != "v3.3.22")
+                if (curVer.Major != 3 || curVer.Minor != 3 || curVer.Build != 23 || curVer.Revision != 0 ||
+                    UpdateManager.FormatShortVersion(curVer) != "v3.3.23")
                 {
                     failures.Add("FAIL_5G_VersionMismatch(" + curVer + ")");
                 }

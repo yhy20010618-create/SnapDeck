@@ -93,7 +93,7 @@ try {
         $files += '/define:COMPARE'
     }
     $exe = Join-Path $work 'Probe.exe'
-    & $csc /nologo /utf8output /nowarn:0649 /optimize+ /platform:x64 /codepage:65001 /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll "/out:$exe" (Join-Path $PSScriptRoot 'Probe.cs') @files
+    & $csc /nologo /utf8output /nowarn:0649 /optimize+ /platform:x64 /codepage:65001 /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll "/out:$exe" (Join-Path $PSScriptRoot 'Probe.cs') @files
     if ($LASTEXITCODE) { throw 'Probe compilation failed' }
     & $exe $Samples
     if ($LASTEXITCODE) { throw 'One or more assertions failed' }

@@ -30,11 +30,11 @@ internal static class BrowserFile
 
     // Keep both the sender HWND and receiving tray alive across A -> B. Exercise
     // the real Windows virtual-file/HDROP path, without starting the desktop app.
-    static void ReceivePair(string[] paths, object tray, ClipboardListenerWindow source, ClipboardListenerWindow output)
+    static void ReceivePair(string[] paths, object tray, ClipboardListenerWindow source, ClipboardListenerWindow output, bool verify)
     {
         const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
         var type = typeof(TrayAppContext);
-        RemoteFilePasteBridge.SetCloudPcGuestOverrideForTest(true);
+        RemoteFilePasteBridge.SetCloudPcGuestOverrideForTest(!verify);
         using (var icon = new NotifyIcon())
         using (var status = new ToolStripMenuItem())
         {
@@ -55,7 +55,18 @@ internal static class BrowserFile
                 }
                 finally { Native("CloseClipboard"); }
                 uint seq = NativeClipboard.GetClipboardSequenceNumber();
-                type.GetMethod("StartRemoteVirtualFileDispatchAsync", flags).Invoke(tray, new object[] { seq, 0L, true, null, false });
+                if (verify)
+                {
+                    var field = type.GetField("_hostFileCoordinator", flags);
+                    var coordinator = FormatterServices.GetUninitializedObject(field.FieldType);
+                    field.FieldType.GetField("_pendingSeq", flags).SetValue(coordinator,seq);
+                    field.SetValue(tray,coordinator);
+                    type.GetField("_remotePptxSeq", flags).SetValue(tray,seq);
+                    type.GetField("_remotePptx", flags).SetValue(tray,d);
+                    Require((bool)type.GetMethod("CanReceivePptx", flags).Invoke(tray,null), "PPTX verification unavailable");
+                    type.GetMethod("ReceiveVerifiedPptxAsync",flags).Invoke(tray,null);
+                }
+                else type.GetMethod("StartRemoteVirtualFileDispatchAsync", flags).Invoke(tray, new object[] { seq, 0L, true, null, false });
                 var sw = Stopwatch.StartNew();
                 while ((uint)type.GetField("_readingFileSeq", flags).GetValue(tray) != 0 && sw.ElapsedMilliseconds < 8000)
                 {
@@ -67,7 +78,8 @@ internal static class BrowserFile
                 Require(Path.GetFileName(received)==d.RawFileName && File.ReadAllBytes(received).SequenceEqual(data),
                     "guest returned stale attachment");
             }
-            Require((int)type.GetField("_remoteFileBridgeCount",flags).GetValue(tray)==paths.Length, "wrong delivery count");
+            if (verify) Require(status.Text.Contains("SHA-256"), "missing verified hash");
+            else Require((int)type.GetField("_remoteFileBridgeCount",flags).GetValue(tray)==paths.Length, "wrong delivery count");
         }
         Console.WriteLine("PASS Windows virtual files in one guest session: " + paths.Length);
     }
@@ -78,9 +90,11 @@ internal static class BrowserFile
         Require(Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") == "github-hosted", "Requires a disposable GitHub runner");
         bool stream = args[0] == "stream";
+        bool locked = args[0] == "locked";
         string[] paths = args.Skip(1).Select(Path.GetFullPath).ToArray();
         string path = paths[0];
         var bytes = File.ReadAllBytes(path);
+        using (var editor = locked ? new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read) : null)
         using (var source = new ClipboardListenerWindow())
         using (var output = new ClipboardListenerWindow())
         {
@@ -90,9 +104,9 @@ internal static class BrowserFile
             var tray = FormatterServices.GetUninitializedObject(type);
             type.GetField("_settings", flags).SetValue(tray, new AppSettings { Enabled = true, PptBridgeEnabled = true });
             type.GetField("_listener", flags).SetValue(tray, output);
-            if (args[0]=="receive")
+            if (args[0]=="receive" || args[0]=="verify")
             {
-                ReceivePair(paths, tray, source, output);
+                ReceivePair(paths, tray, source, output, args[0]=="verify");
                 return 0;
             }
             Require((bool)Native("OpenClipboardRetry", source.Handle, 10, 10), "open");
@@ -108,13 +122,19 @@ internal static class BrowserFile
                 }
                 else Set(NativeClipboard.CF_HDROP, RemoteFilePasteBridge.BuildMultiDropFilesPayload(paths));
                 Set(RemoteFilePasteBridge.CF_PREFERRED_DROPEFFECT, BitConverter.GetBytes(1u));
-                Set(NativeClipboard.CF_UNICODETEXT, System.Text.Encoding.Unicode.GetBytes("chat metadata\0"));
+                if (!locked) Set(NativeClipboard.CF_UNICODETEXT, System.Text.Encoding.Unicode.GetBytes("chat metadata\0"));
             }
             finally { Native("CloseClipboard"); }
             uint seq = NativeClipboard.GetClipboardSequenceNumber();
-            type.GetMethod("StartWeChatFileCopyAsync", flags).Invoke(tray, new object[] { seq, stream });
             var sw = Stopwatch.StartNew();
-            while ((uint)type.GetField("_readingFileSeq", flags).GetValue(tray) != 0 && sw.ElapsedMilliseconds < 8000)
+            if (locked)
+            {
+                RemoteFilePasteBridge.SetCloudPcTransferSessionOverrideForTest(true);
+                Require(RemoteFilePasteBridge.NeedsReadWriteShadow(path), "expected original sharing violation");
+                type.GetMethod("StartLocalFileCopyAsync", flags).Invoke(tray, new object[] { seq });
+            }
+            else type.GetMethod("StartWeChatFileCopyAsync", flags).Invoke(tray, new object[] { seq, stream });
+            while ((uint)type.GetField(locked ? "_localDropSeq" : "_readingFileSeq", flags).GetValue(tray) != 0 && sw.ElapsedMilliseconds < 8000)
             {
                 Application.DoEvents();
                 Thread.Sleep(2);
@@ -135,7 +155,19 @@ internal static class BrowserFile
             uint? effect;
             var list = RemoteFilePasteBridge.ReadDropFilesFromClipboard(output.Handle, out effect);
             Require(effect == 1 && list.Count == paths.Length && list.Distinct().Count() == paths.Length, "HDROP list or copy effect");
-            for (int i = 0; i < paths.Length; i++)
+            if (locked)
+            {
+                Require(sw.ElapsedMilliseconds >= 180 && list.Single()!=path && Path.GetFileName(list.Single())==Path.GetFileName(path),
+                    "original burst or wrong PPT name");
+                string landed = Path.Combine(Path.GetDirectoryName(path), "received.pptx");
+                using (var input = new FileStream(list.Single(), FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var file = File.Create(landed)) input.CopyTo(file);
+                Require(File.ReadAllBytes(landed).SequenceEqual(bytes) && RemoteFilePasteBridge.NeedsReadWriteShadow(path),
+                    "bytes did not survive Windows file transfer with editor still open");
+                Require((string)type.GetMethod("CurrentShadowFolder", flags).Invoke(tray, null)==Path.GetDirectoryName(list.Single()),
+                    "wrong fallback folder");
+            }
+            else for (int i = 0; i < paths.Length; i++)
                 Require(list[i] != paths[i] && File.ReadAllBytes(list[i]).SequenceEqual(File.ReadAllBytes(paths[i])), "HDROP content");
             Require(!Clipboard.ContainsText() && Clipboard.GetFileDropList().Cast<string>().SequenceEqual(list), "consumer format");
             Console.WriteLine("PASS Windows file drop " + args[0] + " files=" + paths.Length);

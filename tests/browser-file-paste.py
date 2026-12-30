@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import zipfile
 
 if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
     raise SystemExit("Requires a disposable GitHub runner")
@@ -37,8 +38,11 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         empty = Path(temp) / "空白.txt"
         empty.write_bytes(b"")
         sequence = [("paths", payload), ("stream", payload), ("paths", payload),
-                    ("paths", changed), ("stream", payload), ("multi", changed)]
+                    ("paths", changed), ("stream", payload), ("multi", changed),
+                    ("locked", payload), ("locked", changed)]
         for i, (mode, content) in enumerate(sequence, 1):
+            if mode == "locked":
+                path = Path(temp) / "打开中的汇报 (2).pptx"
             path.write_bytes(content)
             paths = [path]
             names = [path.name]
@@ -64,5 +68,16 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
             assert len(files) == 1 and files[0]["name"] == latest.name
             assert bytes(files[0]["data"]) == latest.read_bytes()
             print(f"PASS Chrome paste {i} (guest): only the latest file, name and bytes match")
+        with zipfile.ZipFile(first, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", b"<Types/>")
+            z.writestr("ppt/presentation.xml", b"<presentation/>")
+            z.writestr("ppt/media/image1.png", payload)
+        subprocess.run([probe, "verify", first], check=True, timeout=25)
+        page.keyboard.press("Control+v")
+        page.wait_for_function("n => window.files.length >= n", arg=i + 1, timeout=8000)
+        files = page.evaluate("() => window.files.at(-1)")
+        assert len(files) == 1 and files[0]["name"] == first.name
+        assert bytes(files[0]["data"]) == first.read_bytes()
+        print(f"PASS Chrome paste {i+1} (verified PPTX): name and bytes match")
     finally:
         browser.close()

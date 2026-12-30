@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -98,7 +99,7 @@ namespace TableClipImg
 
     public sealed class LockedShadowResult
     {
-        public bool Created, Skipped, Cancelled;
+        public bool Created, Skipped, Cancelled, Retryable;
         public string SkipReason, Error, BatchDir, FirstLockedFileName;
         public int LockedCount, TotalCount;
         public long CopiedBytes, ElapsedMs;
@@ -128,7 +129,6 @@ namespace TableClipImg
         public const uint FD_ATTRIBUTES = 0x00000004, FD_WRITESTIME = 0x00000020, FD_FILESIZE = 0x00000040, FILE_ATTRIBUTE_DIRECTORY = 0x00000010, FILE_ATTRIBUTE_NORMAL = 0x00000080;
         public const uint DROPEFFECT_COPY = 0x00000001, DROPEFFECT_MOVE = 0x00000002;
         private const long SyncHashMaxBatchBytes = 2L * 1024L * 1024L;
-        private const string EmptyFileSha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
         public const long MaxBatchTotalBytes = 100L * 1024L * 1024L, MaxCacheTotalBytes = 300L * 1024L * 1024L;
         public const int StreamChunkBytes = 256 * 1024, MaxFilesPerBatch = 128;
@@ -760,6 +760,9 @@ namespace TableClipImg
                 else unlockedTotalBytes += declaredSizes[i];
             }
             if (lockedCount == 0) { res.Skipped = true; res.SkipReason = "no-locked-files"; return res; }
+            for (int i = 0; i < fileNames.Length; i++)
+                if (EmptyDocument(fileNames[i], declaredSizes[i]))
+                { res.Skipped = res.Retryable = true; res.SkipReason = "empty-document"; return res; }
 
             string batchDir = CreateBatchDir(overrideDropRoot);
             res.BatchDir = batchDir;
@@ -806,7 +809,7 @@ namespace TableClipImg
                         dstFs.Flush();
                     }
                     if (fileCopied != declaredSizes[i])
-                    { res.Skipped = true; res.SkipReason = "source-changing"; return res; }
+                    { res.Skipped = res.Retryable = true; res.SkipReason = "source-changing"; return res; }
                     copiedLockedBytes += fileCopied;
                     string destName = Path.GetFileName(destPath);
                     if (string.IsNullOrEmpty(res.FirstLockedFileName)) res.FirstLockedFileName = destName;
@@ -823,15 +826,40 @@ namespace TableClipImg
                     if (isCancelled != null && isCancelled()) { res.Cancelled = true; return res; }
                     var fi = new FileInfo(filePaths[i]);
                     if (!fi.Exists || fi.Length != declaredSizes[i] || fi.LastWriteTimeUtc != sourceTimes[i])
-                    { res.Skipped = true; res.SkipReason = "source-changing"; return res; }
+                    { res.Skipped = res.Retryable = true; res.SkipReason = "source-changing"; return res; }
                 }
                 sw.Stop();
                 res.LockedCount = lockedCount; res.CopiedBytes = copiedLockedBytes; res.ElapsedMs = sw.ElapsedMilliseconds;
                 succeeded = res.Created = (res.FinalPaths.Count == filePaths.Count && lockedCount > 0);
                 return res;
             }
-            catch (Exception ex) { res.Error = "shadow-copy-failed:" + ex.Message; return res; }
+            catch (Exception ex)
+            {
+                int code = ex.HResult & 0xffff;
+                res.Retryable = ex is IOException && (code == 32 || code == 33 || code == 2);
+                res.Error = "shadow-copy-failed:" + code;
+                return res;
+            }
             finally { if (!succeeded) { res.FinalPaths.Clear(); res.OutgoingFingerprints.Clear(); SafeDeleteDirectory(batchDir); } }
+        }
+
+        // The editor may save in place without changing the length or the visible write time.
+        // Also exercise the receiver's stricter sharing mode before advertising the paths.
+        internal static bool CanTransferShadow(IList<string> sources, LockedShadowResult shadow, Func<bool> stale)
+        {
+            if (!shadow.Created || sources.Count != shadow.FinalPaths.Count ||
+                sources.Count != shadow.OutgoingFingerprints.Count) return false;
+            for (int i = 0; i < sources.Count; i++)
+            {
+                if (stale()) return false;
+                var item = shadow.OutgoingFingerprints[i];
+                string path = shadow.FinalPaths[i];
+                if (string.IsNullOrEmpty(item.ContentSha256) ||
+                    TryComputeFileSha256Hex(path, item.Size, FileShare.Read) != item.ContentSha256) return false;
+                if (path != sources[i] && (stale() ||
+                    TryComputeFileSha256Hex(sources[i], item.Size) != item.ContentSha256)) return false;
+            }
+            return !stale();
         }
 
         private static string CreateBatchDir(string overrideDropRoot)
@@ -851,21 +879,42 @@ namespace TableClipImg
 
         public static int RecordLocalOutgoingClipboardFiles(IntPtr hwnd, out List<string> eligibleLocalPaths, out uint preferredDropEffect)
         {
+            bool busy;
+            uint seq = 0;
+            return RecordLocalOutgoingClipboardFiles(hwnd, out eligibleLocalPaths, out preferredDropEffect, out busy, ref seq, IntPtr.Zero);
+        }
+
+        internal static int RecordLocalOutgoingClipboardFiles(IntPtr hwnd, out List<string> eligibleLocalPaths,
+            out uint preferredDropEffect, out bool busy, ref uint expected, IntPtr owner)
+        {
+            busy = false;
             eligibleLocalPaths = null; preferredDropEffect = 0;
             if (!NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP)) return 0;
             List<string> paths = null;
-            if (!Win32Native.OpenClipboardRetry(hwnd, 8, 3)) return 0;
+            bool guarded = expected != 0;
+            if (!Win32Native.OpenClipboardRetry(hwnd, guarded ? 1 : 8, 3)) { busy = true; return 0; }
             try
             {
+                if (guarded && (NativeClipboard.GetClipboardSequenceNumber() != expected || Win32Native.GetClipboardOwner() != owner)) return 0;
                 IntPtr hDrop = Win32Native.GetClipboardData(NativeClipboard.CF_HDROP);
                 if (hDrop == IntPtr.Zero) return 0;
                 paths = Win32Native.ReadDropFilesFromHGlobal(hDrop, MaxFilesPerBatch);
                 if (paths.Count == 0) return 0;
                 if (!TryReadCopyEffect(out preferredDropEffect)) return 0;
+                // GetClipboardData may render an Explorer format lazily. Only follow a
+                // render observed under this lock, never a copy which races CloseClipboard.
+                if (guarded)
+                {
+                    uint rendered = NativeClipboard.GetClipboardSequenceNumber();
+                    if (rendered == 0 || Win32Native.GetClipboardOwner() != owner ||
+                        (rendered != expected && owner == IntPtr.Zero)) return 0;
+                    expected = rendered;
+                }
             }
             catch { return 0; }
             finally { Win32Native.CloseClipboard(); }
 
+            if (guarded && (NativeClipboard.GetClipboardSequenceNumber() != expected || Win32Native.GetClipboardOwner() != owner)) return 0;
             if (paths == null || paths.Count == 0) return 0;
             var items = new List<FileFingerprintItem>(paths.Count);
             var localPathItems = new List<LocalOutgoingPathExpectation>(paths.Count);
@@ -963,18 +1012,28 @@ namespace TableClipImg
 
         internal static string TryComputeFileSha256Hex(string filePath, long maxBytes = MaxBatchTotalBytes)
         {
+            return TryComputeFileSha256Hex(filePath, maxBytes, FileShare.ReadWrite | FileShare.Delete);
+        }
+
+        private static string TryComputeFileSha256Hex(string filePath, long maxBytes, FileShare share)
+        {
             if (string.IsNullOrWhiteSpace(filePath)) return null;
             try
             {
                 FileInfo fi = new FileInfo(filePath);
                 if (!fi.Exists || fi.Length < 0 || fi.Length > maxBytes) return null;
-                if (fi.Length == 0) return EmptyFileSha256;
                 byte[] buf = new byte[65536];
                 using (var sha = SHA256.Create())
-                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, share, 65536))
                 {
-                    int read;
-                    while ((read = fs.Read(buf, 0, buf.Length)) > 0) sha.TransformBlock(buf, 0, read, null, 0);
+                    int read; long bytes = 0;
+                    while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        bytes += read;
+                        if (bytes > maxBytes) return null;
+                        sha.TransformBlock(buf, 0, read, null, 0);
+                    }
+                    if (bytes != fi.Length) return null;
                     sha.TransformFinalBlock(buf, 0, 0);
                     return BytesToLowerHex(sha.Hash);
                 }
@@ -2352,6 +2411,82 @@ namespace TableClipImg
                 return null;
             }
             finally { if (pMem != IntPtr.Zero) Win32Native.GlobalUnlock(hGlobal); }
+        }
+
+        // ZipArchive on .NET Framework can inflate damaged same-length members without
+        // checking their CRC. Compare every member with its central directory record.
+        // No extraction, XML execution, Office automation or external references.
+        internal static bool VerifyPptx(string path, Func<bool> stale)
+        {
+            const int maxEntries = 16384;
+            const long maxInflated = 512L * 1024 * 1024;
+            try
+            {
+                using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var reader = new BinaryReader(file, Encoding.UTF8, true))
+                {
+                    if (file.Length < 22 || file.Length > MaxBatchTotalBytes || reader.ReadUInt32() != 0x04034b50) return false;
+                    int tailSize = (int)Math.Min(file.Length, 65535 + 22);
+                    file.Position = file.Length - tailSize;
+                    byte[] tail = reader.ReadBytes(tailSize);
+                    int end = tail.Length - 22;
+                    for (; end >= 0; end--)
+                        if (BitConverter.ToUInt32(tail,end)==0x06054b50 &&
+                            end + 22 + BitConverter.ToUInt16(tail,end+20)==tail.Length) break;
+                    if (end < 0 || BitConverter.ToUInt32(tail,end+4)!=0) return false;
+                    int count = BitConverter.ToUInt16(tail,end+10);
+                    long directory = BitConverter.ToUInt32(tail,end+16);
+                    long limit = file.Length - tailSize + end;
+                    if (count < 2 || count > maxEntries || count != BitConverter.ToUInt16(tail,end+8) ||
+                        directory + BitConverter.ToUInt32(tail,end+12) != limit) return false;
+                    var crc = new uint[count];
+                    file.Position = directory;
+                    long total = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (stale() || file.Position + 46 > limit || reader.ReadUInt32()!=0x02014b50) return false;
+                        file.Position += 12;
+                        crc[i] = reader.ReadUInt32();
+                        file.Position += 4;
+                        total += reader.ReadUInt32();
+                        if (total > maxInflated) return false;
+                        int skip = reader.ReadUInt16() + reader.ReadUInt16() + reader.ReadUInt16();
+                        file.Position += 12 + skip;
+                    }
+                    if (file.Position != limit) return false;
+                    file.Position = 0;
+                    using (var archive = new ZipArchive(file, ZipArchiveMode.Read, true))
+                    {
+                        if (archive.Entries.Count != count) return false;
+                        var names = new HashSet<string>(StringComparer.Ordinal);
+                        byte[] buffer = new byte[65536];
+                        for (int i = 0; i < count; i++)
+                        {
+                            var entry = archive.Entries[i];
+                            if (stale() || !names.Add(entry.FullName)) return false;
+                            uint digest = 0xffffffff;
+                            long bytes = 0;
+                            using (var stream = entry.Open())
+                            {
+                                int n;
+                                while ((n = stream.Read(buffer,0,buffer.Length)) > 0)
+                                {
+                                    bytes += n;
+                                    total -= n;
+                                    if (stale() || bytes > entry.Length || total < 0) return false;
+                                    digest = PptClipboardBridge.UpdateCrc32(digest,buffer,0,n);
+                                }
+                            }
+                            if (~digest != crc[i] || bytes != entry.Length) return false;
+                        }
+                        var presentation = archive.GetEntry("ppt/presentation.xml");
+                        var types = archive.GetEntry("[Content_Types].xml");
+                        return total == 0 && presentation != null && presentation.Length > 0 &&
+                            types != null && types.Length > 0 && !stale();
+                    }
+                }
+            }
+            catch (Exception) { return false; }
         }
 
         public static byte[] BuildMultiDropFilesPayload(IList<string> filePaths) { return Win32Native.BuildDropFilesPayload(filePaths); }

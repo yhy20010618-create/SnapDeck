@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.Serialization;
 using System.Threading;
@@ -24,12 +25,65 @@ namespace TableClipImg
                 "wechat-drop", "wechat-cut", "wechat-preview", "wechat-change", "wechat-busy", "wechat-delayed", "wechat-image",
                 "wechat-mixed", "wechat-mismatch", "wechat-pair", "wechat-wrong-bytes", "wechat-virtual-cut",
                 "recopy-retarget", "recopy-held", "recopy-busy", "locked-busy", "locked-change",
+                "locked-ppt", "locked-read-busy", "locked-save", "locked-pause", "locked-new-copy",
+                "locked-cut", "locked-zero", "locked-unlocked", "locked-duplicate",
+                "locked-render", "locked-replaced", "locked-switch-owner", "locked-after-render",
+                "pptx-good", "pptx-bad", "pptx-retry", "pptx-stale", "pptx-paused", "pptx-switch", "pptx-zero", "pptx-busy",
                 "wechat-startup", "wechat-startup-stream", "wechat-startup-cut",
                 "switch-host", "switch-edited", "switch-paste", "switch-expired", "switch-guest",
                 "switch-before-notify", "switch-stall", "switch-slow", "switch-rejected",
                 "switch-late", "switch-late-edited", "switch-warning", "switch-stale-warning", "switch-ctrl",
                 "switch-guest-late", "switch-guest-late-paste", "switch-guest-late-edited" })
                 test("F14 file echo " + mode, delegate { Replay(mode); });
+        }
+
+        static void ReceivePptx(string mode, TrayAppContext tray, R.QueueContext pump, Timer timer,
+            AppSettings cfg, byte[] payload, string root)
+        {
+            byte[] good;
+            using (var ms = new MemoryStream())
+            {
+                using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, true))
+                    foreach (string name in new[] { "[Content_Types].xml", "ppt/presentation.xml", "ppt/media/image.png" })
+                        using (var stream = zip.CreateEntry(name).Open()) stream.Write(payload,0,payload.Length);
+                good=ms.ToArray();
+            }
+            var corrupt=(byte[])good.Clone();
+            // Leave the archive, uncompressed lengths and actual contents intact, break a central CRC only.
+            int central = BitConverter.ToInt32(good,good.Length-6);
+            corrupt[central+16]^=1;
+            if (mode=="pptx-zero") Array.Clear(corrupt,0,corrupt.Length);
+            Fake.Guest=false; Fake.Foreground="explorer"; W.Owner=Fake.FileOwner; Fake.VirtualFile=true;
+            int reads=0;
+            var d=new RemoteVirtualFileDescriptor{ RawFileName="校验测试.pptx", HasFileSize=true, ExpectedSize=good.Length };
+            Action<byte[]> provide = contents => {
+                var spec=new MockVirtualFileSpec { Descriptor=d, Bytes=contents, StreamMaxChunk=4096 };
+                spec.OnStreamChunkRead=n=>{ if(n==1) Interlocked.Increment(ref reads); };
+                W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{spec});
+            };
+            bool ok=mode=="pptx-good" || mode=="pptx-busy" || mode=="pptx-retry";
+            provide(ok && mode!="pptx-retry" ? good : corrupt);
+            R.Call(tray,"OnClipboardChanged");
+            R.Call(tray,"OnRemoteVirtualFileDebounceTick",timer,EventArgs.Empty);
+            while ((uint)R.Field(tray,"_readingFileSeq")!=0) pump.RunNext();
+            if (reads!=0 || Fake.ToastCount!=0 || Fake.DropEmptyCalls!=0 || !(bool)R.Call(tray,"CanReceivePptx"))
+                throw new Exception("passive Explorer probe or unavailable action "+reads+"/"+Fake.ToastCount);
+            if (mode=="pptx-busy") Fake.DropBusyRemaining=2;
+            R.Call(tray,"ReceiveVerifiedPptxAsync");
+            pump.RunNext();
+            if(mode=="pptx-stale") ++W.Seq;
+            if(mode=="pptx-paused") cfg.Enabled=false;
+            if(mode=="pptx-switch") { d.RawFileName="changed.pptx"; provide(good); }
+            if(mode=="pptx-retry") provide(good);
+            while ((uint)R.Field(tray,"_readingFileSeq")!=0) pump.RunNext();
+            while (pump.TryNext(0)) {}
+            int writes=ok?1:0;
+            if (Fake.DropWriteCalls!=writes || Fake.DropEmptyCalls!=writes || Directory.GetDirectories(root).Length!=writes ||
+                (ok && !File.ReadAllBytes(Fake.PublishedDropPaths.Single()).SequenceEqual(good)) ||
+                (mode=="pptx-bad" && reads!=2) || (mode=="pptx-retry" && reads!=2) ||
+                Fake.ToastCount!=((mode=="pptx-stale" || mode=="pptx-paused") ? 0 : 1))
+                throw new Exception("PPTX reads="+reads+" writes="+Fake.DropWriteCalls+" notices="+Fake.ToastCount+
+                    " batches="+Directory.GetDirectories(root).Length);
         }
 
         // Keep one resident and one viewer window alive while the user switches files.
@@ -240,9 +294,70 @@ namespace TableClipImg
                 var start = DateTime.UtcNow.AddMinutes(-1);
                 byte[] bytes = new byte[mode == "empty-doc" ? 0 : repeat || wechat ? 87822 : 14009];
                 new Random(3320).NextBytes(bytes);
+                if (mode.StartsWith("pptx-"))
+                {
+                    ReceivePptx(mode,tray,pump,file,cfg,bytes,root);
+                    return;
+                }
                 if (mode.StartsWith("switch-"))
                 {
                     ReplaySwitch(mode, tray, pump, coordinator, file, bytes, root);
+                    return;
+                }
+                if (mode.StartsWith("locked-") && mode!="locked-busy" && mode!="locked-change")
+                {
+                    // The first notification points to the WPS file. A receiver still busy with
+                    // that notification for 180 ms will miss any replacement in that interval.
+                    ResidentTableTests.Owner = "explorer";
+                    Fake.VirtualFile=false;
+                    F.SetCloudPcTransferSessionOverrideForTest(true);
+                    string path=Path.Combine(root,"测试汇报 (1).pptx");
+                    if (mode=="locked-zero") bytes=new byte[0];
+                    File.WriteAllBytes(path,bytes);
+                    W.Owner=Fake.FileOwner;
+                    W.SetBytesToClipboard(NativeClipboard.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                    W.SetBytesToClipboard(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(mode=="locked-cut"?2u:5u));
+                    W.Busy=mode=="locked-read-busy";
+                    if (mode=="locked-render" || mode=="locked-after-render") W.AtRead=delegate { ++W.Seq; };
+                    if (mode=="locked-replaced" || mode=="locked-after-render") W.AtClose=delegate { ++W.Seq; };
+                    if (mode=="locked-switch-owner") W.AtRead=delegate { W.Owner=new IntPtr(920); };
+                    using (var hold=mode=="locked-unlocked"?null:new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+                    {
+                        if (hold!=null && !F.NeedsReadWriteShadow(path)) throw new Exception("original did not reproduce sharing violation");
+                        var clock=System.Diagnostics.Stopwatch.StartNew();
+                        R.Call(tray,"OnClipboardChanged");
+                        W.Busy=false;
+                        bool receive=mode=="locked-ppt" || mode=="locked-read-busy" || mode=="locked-save" || mode=="locked-duplicate" || mode=="locked-render";
+                        if (mode=="locked-cut" || mode=="locked-unlocked") { while (pump.TryNext(350)) {} }
+                        else
+                        {
+                            pump.TryNext(500);
+                            if (mode=="locked-pause") cfg.Enabled=false;
+                            if (mode=="locked-new-copy") ++W.Seq;
+                            if (mode=="locked-duplicate") R.Call(tray,"OnClipboardChanged");
+                            if (mode=="locked-save")
+                            {
+                                bytes[0]^=1;
+                                hold.WriteByte(bytes[0]); hold.Flush();
+                            }
+                            while (Fake.DropWriteCalls==0 && pump.TryNext(500)) {}
+                            if (receive && (Fake.DropWriteCalls==0 || clock.ElapsedMilliseconds<180))
+                                throw new Exception("receiver still has locked original at " + clock.ElapsedMilliseconds + "ms, writes=" + Fake.DropWriteCalls);
+                            while (pump.TryNext(350)) {}
+                        }
+                        if (Fake.DropWriteCalls!=(receive?1:0) || Fake.ToastCount!=0)
+                            throw new Exception("unexpected publication or toast: "+Fake.DropWriteCalls+"/"+Fake.ToastCount);
+                        if (receive)
+                        {
+                            string copy=Fake.PublishedDropPaths.Single();
+                            if (copy==path || Path.GetFileName(copy)!=Path.GetFileName(path) || F.NeedsReadWriteShadow(copy) ||
+                                !File.ReadAllBytes(copy).SequenceEqual(bytes)) throw new Exception("wrong or stale snapshot");
+                            if ((string)R.Call(tray,"CurrentShadowFolder")!=Path.GetDirectoryName(copy))
+                                throw new Exception("current snapshot unavailable");
+                            ++W.Seq;
+                            if (R.Call(tray,"CurrentShadowFolder")!=null) throw new Exception("stale snapshot offered");
+                        }
+                    }
                     return;
                 }
                 if (mode.StartsWith("locked-"))
@@ -254,10 +369,11 @@ namespace TableClipImg
                     F.SetCloudPcTransferSessionOverrideForTest(true);
                     using (var hold = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
                     {
-                        R.Call(tray, "StartLockedFileShadowCheckAsync", W.Seq, new List<string>{path}, 1u);
+                        W.SetBytesToClipboard(NativeClipboard.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                        R.Call(tray, "StartLocalFileCopyAsync", W.Seq);
                         pump.RunNext();
                         if (mode=="locked-change") ++W.Seq;
-                        while (pump.TryNext(250)) {}
+                        while (pump.TryNext(500)) {}
                     }
                     bool success = mode=="locked-busy";
                     if (Fake.DropWriteCalls != (success ? 1 : 0) || (success &&

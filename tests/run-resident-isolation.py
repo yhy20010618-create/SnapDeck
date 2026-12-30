@@ -85,6 +85,7 @@ def isolate(name, s):
         s = s.replace('NativeClipboard.GetCurrentForegroundWindowInfo()', 'ResidentFakes.WindowInfo()')
         s = s.replace('RemoteFilePasteBridge.IsCloudPcGuestEnvironment()', 'ResidentFakes.Guest')
         s = s.replace('RemoteFilePasteBridge.DispatchRemoteVirtualFileStaAsync(', 'ResidentFakes.DispatchVirtualFile(')
+        s = s.replace('RemoteFilePasteBridge.RecordLocalOutgoingClipboardFiles(_listener.Handle,', 'RemoteFilePasteBridge.RecordLocalOutgoingClipboardFiles(IntPtr.Zero,')
         s = s.replace('RemoteFilePasteBridge.WriteDropFilesToClipboardWithStatus(_listener.Handle,', 'ResidentFakes.WriteDropFiles(IntPtr.Zero,')
         s = s.replace('PptClipboardBridge.CompleteUnpackOnCallerThread(_listener.Handle,', 'ResidentFakes.CompletePptUnpack(IntPtr.Zero,')
         s = s.replace('NativeClipboard.GetOwnedSequence(_listener.Handle)', 'ResidentFakes.OwnedSequence()')

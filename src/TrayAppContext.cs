@@ -1215,6 +1215,11 @@ namespace TableClipImg
         private uint _readingFileSeq, _earlyFilePasteSeq, _guestWriteRetrySeq;
         private uint _weChatCopySeq;
         private IntPtr _weChatOwner;
+        private uint _localDropSeq, _shadowFolderSeq;
+        private IntPtr _localDropOwner;
+        private string _shadowFolder;
+        private uint _remotePptxSeq;
+        private RemoteVirtualFileDescriptor _remotePptx;
         private ForegroundWindowInfo _earlyFilePasteTarget;
         private IntPtr _virtualFileOwner, _earlyFilePasteOwner;
         private uint _lastScheduledFileSeq;
@@ -1948,9 +1953,21 @@ namespace TableClipImg
                 new ToolStripMenuItem("打开日志与配置目录", null, delegate { try { Process.Start("explorer.exe", AppSettings.DataDir); } catch { } })
             });
 
+            var revealCopy = new ToolStripMenuItem("打开本次文件副本所在文件夹", null, delegate {
+                string folder = CurrentShadowFolder();
+                if (folder == null) return;
+                try { Process.Start("explorer.exe", "\"" + folder + "\""); }
+                catch { UpdateUiState("无法打开副本文件夹"); }
+            });
+            var receivePptx = new ToolStripMenuItem("校验接收 PPTX", null, delegate { ReceiveVerifiedPptxAsync(); });
+            menu.Opening += delegate {
+                revealCopy.Visible = CurrentShadowFolder() != null;
+                receivePptx.Visible = CanReceivePptx();
+            };
             menu.Items.AddRange(new ToolStripItem[]
             {
                 _miStatus, new ToolStripSeparator(),
+                revealCopy, receivePptx,
                 _miCapture, _miPin, _miOcr, new ToolStripSeparator(),
                 new ToolStripMenuItem("打开工作台…", null, delegate { ShowSettingsDialog(); }) { Tag = VectorIcon.Settings }, miMore,
                 new ToolStripSeparator(), _miPause,
@@ -2262,6 +2279,7 @@ namespace TableClipImg
             uint seq = NativeClipboard.GetClipboardSequenceNumber();
             if (seq == _lastOwnSequence) return;
             if (seq != 0 && seq == _weChatCopySeq && Win32Native.GetClipboardOwner() == _weChatOwner) return;
+            if (seq != 0 && seq == _localDropSeq && Win32Native.GetClipboardOwner() == _localDropOwner) return;
             // Multiple queued updates can observe one clipboard version. Keep the probe,
             // foreground dwell, STA read or pending write and its original completion.
             if (seq != 0 && _settings.Enabled && _settings.PptBridgeEnabled &&
@@ -2345,13 +2363,8 @@ namespace TableClipImg
                     !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_TCI_PPT_PACKED))
                 {
                     CancelPendingRemoteImagePrefetch();
-                    List<string> outgoingPaths; uint dropEffect;
-                    int recorded = RemoteFilePasteBridge.RecordLocalOutgoingClipboardFiles(_listener.Handle, out outgoingPaths, out dropEffect);
                     _lastProcessedSequence = seq;
-                    if (recorded > 0 && outgoingPaths != null && outgoingPaths.Count > 0 &&
-                        (dropEffect & RemoteFilePasteBridge.DROPEFFECT_MOVE) == 0 &&
-                        RemoteFilePasteBridge.IsCloudPcTransferSessionActive())
-                        StartLockedFileShadowCheckAsync(seq, outgoingPaths, dropEffect);
+                    StartLocalFileCopyAsync(seq);
                     return;
                 }
 
@@ -2455,7 +2468,20 @@ namespace TableClipImg
             return true;
         }
 
-        private void CancelPendingLockedFileShadow() { Interlocked.Increment(ref _lockedShadowGen); }
+        private void CancelPendingLockedFileShadow()
+        {
+            Interlocked.Increment(ref _lockedShadowGen);
+            _localDropSeq = _shadowFolderSeq = 0;
+            _shadowFolder = null;
+        }
+
+        private string CurrentShadowFolder()
+        {
+            // Show only the complete, current batch. Never fall back to an earlier copy.
+            return _shadowFolderSeq != 0 && _settings.Enabled && _settings.PptBridgeEnabled &&
+                   NativeClipboard.GetOwnedSequence(_listener.Handle) == _shadowFolderSeq &&
+                   Directory.Exists(_shadowFolder) ? _shadowFolder : null;
+        }
 
         private async void StartWeChatFileCopyAsync(uint seq, bool virtualOnly)
         {
@@ -2578,12 +2604,14 @@ namespace TableClipImg
             }
         }
 
-        private async Task<bool> PublishLocalFilesAsync(IList<string> paths, uint expected, Func<bool> current)
+        private async Task<bool> PublishLocalFilesAsync(IList<string> paths, uint expected, Func<bool> current,
+            Func<bool> validateFiles = null)
         {
             for (int attempt = 0; attempt < 5 && current(); attempt++)
             {
                 if (attempt != 0) await Task.Delay(attempt * 40);
                 if (!current()) break;
+                if (validateFiles != null && (!await Task.Run(validateFiles) || !current())) break;
                 _isWritingOwnClipboard = true;
                 try
                 {
@@ -2601,10 +2629,17 @@ namespace TableClipImg
             return false;
         }
 
-        private async void StartLockedFileShadowCheckAsync(uint triggerSeq, List<string> paths, uint preferredDropEffect)
+        // Explorer advertises the locked original first. Keep our single update outside
+        // the initial notification burst. Do not hold the clipboard during the wait.
+        private const int LockedShadowSettleMs = 300;
+
+        private async void StartLocalFileCopyAsync(uint triggerSeq)
         {
+            if (triggerSeq == 0) return;
             long gen = Interlocked.Increment(ref _lockedShadowGen);
-            IntPtr owner = Win32Native.GetClipboardOwner();
+            IntPtr owner = _localDropOwner = Win32Native.GetClipboardOwner();
+            _localDropSeq = triggerSeq;
+            var elapsed = Stopwatch.StartNew();
             LockedShadowResult shadow = null;
             bool delivered = false;
             try
@@ -2616,23 +2651,68 @@ namespace TableClipImg
                 Func<bool> current = delegate {
                     return !stale() && !_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled;
                 };
-                shadow = await Task.Run(delegate {
-                    return RemoteFilePasteBridge.CreateShadowCopiesForLockedFiles(paths, preferredDropEffect, stale);
-                });
-                if (!shadow.Created)
+                List<string> paths; uint effect;
+                for (int read = 0; ; read++)
                 {
-                    if (shadow.Error != null) AppLogger.Log("LOCKED-SHADOW aborted: " + shadow.Error);
-                    return;
+                    if (read > 0) await Task.Delay(read * 40);
+                    if (!current()) return;
+                    bool busy;
+                    int count = RemoteFilePasteBridge.RecordLocalOutgoingClipboardFiles(_listener.Handle, out paths, out effect, out busy, ref triggerSeq, owner);
+                    if (!current()) return;
+                    _localDropSeq = _lastProcessedSequence = triggerSeq;
+                    if (busy && read < 4) continue;
+                    if (busy) AppLogger.Log("LOCKED-SHADOW unavailable: clipboard read busy");
+                    if (count == 0 || !RemoteFilePasteBridge.IsCloudPcTransferSessionActive()) return;
+                    break;
                 }
-                delivered = await PublishLocalFilesAsync(shadow.FinalPaths, triggerSeq, current);
-                if (!delivered) return;
-                RemoteFilePasteBridge.RecordLocalOutgoingFiles(shadow.OutgoingFingerprints);
-                AppLogger.Log(string.Format("OK [LOCKED-SHADOW] locked={0}/{1} bytes={2} {3}ms", shadow.LockedCount, shadow.TotalCount, shadow.CopiedBytes, shadow.ElapsedMs));
-                RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
+                for (int attempt = 0; attempt < 3 && current(); attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(attempt * 100);
+                    if (!current()) return;
+                    shadow = await Task.Run(delegate {
+                        return RemoteFilePasteBridge.CreateShadowCopiesForLockedFiles(paths, effect, stale);
+                    });
+                    if (!current()) return;
+                    if (!shadow.Created)
+                    {
+                        if (shadow.Retryable && attempt < 2) continue;
+                        if (shadow.Error != null || shadow.Retryable)
+                            AppLogger.Log("LOCKED-SHADOW unavailable: " + (shadow.Error ?? shadow.SkipReason));
+                        return;
+                    }
+                    long delay = LockedShadowSettleMs - elapsed.ElapsedMilliseconds;
+                    if (delay > 0) await Task.Delay((int)delay);
+                    bool verified = false;
+                    delivered = await PublishLocalFilesAsync(shadow.FinalPaths, triggerSeq, current, delegate {
+                        return verified = RemoteFilePasteBridge.CanTransferShadow(paths, shadow, stale);
+                    });
+                    if (delivered)
+                    {
+                        RemoteFilePasteBridge.RecordLocalOutgoingFiles(shadow.OutgoingFingerprints);
+                        if (shadow.LockedCount == shadow.TotalCount)
+                        {
+                            _shadowFolder = shadow.BatchDir;
+                            _shadowFolderSeq = _lastOwnSequence;
+                        }
+                        AppLogger.Log(string.Format("OK [LOCKED-SHADOW] locked={0}/{1} bytes={2} copy={3}ms publish={4}ms attempt={5}",
+                            shadow.LockedCount, shadow.TotalCount, shadow.CopiedBytes, shadow.ElapsedMs, elapsed.ElapsedMilliseconds, attempt + 1));
+                        RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
+                        return;
+                    }
+                    if (!current()) return;
+                    if (verified || attempt == 2)
+                    {
+                        AppLogger.Log(verified ? "LOCKED-SHADOW unavailable: clipboard write" : "LOCKED-SHADOW unavailable: file changed or busy");
+                        return;
+                    }
+                    RemoteFilePasteBridge.SafeDeleteDirectory(shadow.BatchDir);
+                    shadow = null;
+                }
             }
-            catch (Exception ex) { AppLogger.Log("StartLockedFileShadowCheckAsync error: " + ex.Message); }
+            catch (Exception ex) { AppLogger.Log("LOCKED-SHADOW interrupted: " + ex.GetType().Name); }
             finally
             {
+                if (Interlocked.Read(ref _lockedShadowGen) == gen) _localDropSeq = 0;
                 if (!delivered && shadow != null && shadow.Created) RemoteFilePasteBridge.SafeDeleteDirectory(shadow.BatchDir);
             }
         }
@@ -2765,6 +2845,8 @@ namespace TableClipImg
 
         private void CancelPendingRemoteVirtualFileDispatch()
         {
+            _remotePptxSeq = 0;
+            _remotePptx = null;
             if (!_timersDisposed && _remoteVirtualFileDebounceTimer != null) _remoteVirtualFileDebounceTimer.Stop();
             Interlocked.Increment(ref _remoteVirtualFileGen);
             _readingFileSeq = _earlyFilePasteSeq = 0;
@@ -2781,6 +2863,87 @@ namespace TableClipImg
             DiscardSpeculativeCache();
             AbortGuestFileWriteRetry();
             if (_hostFileCoordinator != null) _hostFileCoordinator.Reset();
+        }
+
+        private bool CanReceivePptx()
+        {
+            return _remotePptxSeq != 0 && _remotePptx != null && !_timersDisposed &&
+                _settings.Enabled && _settings.PptBridgeEnabled && !_speculativeFileInFlight &&
+                _readingFileSeq == 0 && _hostFileCoordinator.PendingSeq == _remotePptxSeq &&
+                _virtualFileOwner != IntPtr.Zero && Win32Native.GetClipboardOwner() == _virtualFileOwner &&
+                NativeClipboard.GetClipboardSequenceNumber() == _remotePptxSeq &&
+                PptClipboardBridge.HasIncomingRemoteVirtualFile();
+        }
+
+        // Explicit alternative to native Explorer paste. The passive file-manager probe
+        // must never start reading FileContents or compete with Explorer's paste.
+        private async void ReceiveVerifiedPptxAsync()
+        {
+            if (!CanReceivePptx()) return;
+            uint seq = _remotePptxSeq;
+            var desc = _remotePptx;
+            IntPtr owner = _virtualFileOwner;
+            CancelPendingRemoteVirtualFileDispatch();
+            long gen = Interlocked.Read(ref _remoteVirtualFileGen);
+            _readingFileSeq = seq;
+            Func<bool> stale = delegate {
+                return Interlocked.Read(ref _remoteVirtualFileGen) != gen ||
+                    Win32Native.GetClipboardOwner() != owner || NativeClipboard.GetClipboardSequenceNumber() != seq;
+            };
+            Func<bool> current = delegate { return !_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled && !stale(); };
+            RemoteFileMaterializeResult files = null;
+            bool delivered = false;
+            try
+            {
+                UpdateUiState("正在校验接收 PPTX");
+                for (int attempt = 0; attempt < 2 && current(); attempt++)
+                {
+                    if (attempt != 0) await Task.Delay(180);
+                    if (!current()) return;
+                    var result = await RemoteFilePasteBridge.DispatchRemoteVirtualFileStaAsync(false, stale, null,
+                        RemoteFilePasteBridge.DefaultBatchTotalTimeoutMs, RemoteFilePasteBridge.DefaultChunkStallTimeoutMs,
+                        null, true, true, false, false, null, seq);
+                    files = result.FileResult;
+                    if (!current() || result.Kind != RemoteVirtualFileKind.MaterializedFiles || files == null ||
+                        !files.Handled || files.Descriptors.Count != 1 || files.LocalFilePaths.Count != 1) return;
+                    var live = files.Descriptors[0];
+                    if (live.RawFileName != desc.RawFileName || live.HasFileSize != desc.HasFileSize ||
+                        live.ExpectedSize != desc.ExpectedSize || live.HasWriteTime != desc.HasWriteTime ||
+                        live.WriteTimeUtc != desc.WriteTimeUtc) return;
+                    string path = files.LocalFilePaths[0];
+                    if (!await Task.Run(delegate { return RemoteFilePasteBridge.VerifyPptx(path, stale); }))
+                    {
+                        files.Discard();
+                        files = null;
+                        continue;
+                    }
+                    string digest = files.ActualFileSha256s[0];
+                    delivered = await PublishLocalFilesAsync(files.LocalFilePaths, seq, current,
+                        delegate { return RemoteFilePasteBridge.TryComputeFileSha256Hex(path) == digest; });
+                    if (!delivered) return;
+                    _shadowFolder = files.BatchDir;
+                    _shadowFolderSeq = _lastOwnSequence;
+                    RemoteFilePasteBridge.RecordMaterializedRemoteFiles(files.Descriptors, files.ActualFileSizes, files.ActualFileSha256s);
+                    RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
+                    UpdateUiState("PPTX 已校验 · SHA-256 " + digest.Substring(0,12).ToUpperInvariant());
+                    AppleHudToast.ShowNear("PPTX 校验通过，可以粘贴到本地文件夹", Cursor.Position);
+                    return;
+                }
+            }
+            catch (Exception ex) { AppLogger.Log("PPTX receive interrupted: " + ex.GetType().Name); }
+            finally
+            {
+                if (!delivered && files != null) files.Discard();
+                if (gen == Interlocked.Read(ref _remoteVirtualFileGen))
+                {
+                    _readingFileSeq = 0;
+                    if (!delivered && current())
+                    {
+                        UpdateUiState("PPTX 未通过校验");
+                        AppleHudToast.ShowNear("PPTX 未能校验接收，请在云电脑重新复制或使用 ZIP 传输", Cursor.Position);
+                    }
+                }
+            }
         }
 
         private static bool IsGuestEarlyPasteAllowedTarget()
@@ -3843,6 +4006,13 @@ namespace TableClipImg
                         {
                             List<RemoteFilePasteBridge.LocalOutgoingPathExpectation> bounceRecovery =
                                 RemoteFilePasteBridge.TryMatchRecentOutgoingLocalPaths(dispatch.FileResult.Descriptors, arrivalUtc);
+                            var desc = dispatch.FileResult.Descriptors[0];
+                            if (dispatch.FileResult.Descriptors.Count == 1 && desc.RawFileName != null &&
+                                desc.RawFileName.EndsWith(".pptx", StringComparison.OrdinalIgnoreCase))
+                            {
+                                _remotePptxSeq = effectiveSeq;
+                                _remotePptx = desc;
+                            }
                             RegisterHostFilePending(effectiveSeq, bounceRecovery, fgNow);
                             AppLogger.Log(string.Format("FILE-BRIDGE deferred on local host (fg={0} files={1} seq={2} dwell={3} localBounce={4})",
                                 string.IsNullOrEmpty(fgNow) ? "none" : fgNow, dispatch.FileResult.Descriptors.Count, effectiveSeq,
