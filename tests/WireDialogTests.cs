@@ -91,6 +91,11 @@ namespace TableClipImg
             CheckReason(new IOException("test",new WebException("test",WebExceptionStatus.SecureChannelFailure)),"安全连接");
             CheckReason(new WebException("test",WebExceptionStatus.NameResolutionFailure),"解析");
             CheckReason(new WebException("test",WebExceptionStatus.TrustFailure),"证书");
+            CheckReason(new WireCertificateException("RemoteCertificateNameMismatch",null),"域名");
+            CheckReason(new WireCertificateException("NotTimeValid",null),"有效期");
+            CheckReason(new WireCertificateException("PartialChain",null),"证书链");
+            CheckReason(new WireCertificateException("ExplicitDistrust",null),"禁用");
+            CheckReason(new WireCertificateException("Revoked",null),"吊销");
             string clip="",copy="";
             bool busy=false;
             Func<string> read=()=>{if (busy) throw new InvalidOperationException(); return clip;};

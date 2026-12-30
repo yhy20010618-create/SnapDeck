@@ -6,6 +6,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 
 namespace TableClipImg
 {
@@ -41,8 +45,97 @@ namespace TableClipImg
             }
         }
 
+        // Temporary keys and in-memory stores only. Exercise the Windows TLS
+        // policy even on CI where no production relay is available.
+        static void WindowsChain()
+        {
+            using (var signer=new RSACng(2048))
+            using (var server=new RSACng(2048))
+            {
+                var now=DateTimeOffset.UtcNow;
+                var caRequest=new CertificateRequest("CN=Temporary Relay Test CA",signer,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true,false,0,true));
+                caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign,true));
+                var issuer=X509SignatureGenerator.CreateForRSA(signer,RSASignaturePadding.Pkcs1);
+                using (var ca=caRequest.CreateSelfSigned(now.AddDays(-3),now.AddDays(2)))
+                {
+                    var native=typeof(WireTrust).GetMethod("VerifyServer",BindingFlags.Static|BindingFlags.NonPublic);
+                    foreach (string mode in new[]{"valid","expired","client"})
+                    {
+                        var req=new CertificateRequest("CN=relay.invalid",server,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                        var names=new SubjectAlternativeNameBuilder();
+                        names.AddDnsName("relay.invalid");
+                        req.CertificateExtensions.Add(names.Build());
+                        var oid=new Oid(mode=="client"?"1.3.6.1.5.5.7.3.2":"1.3.6.1.5.5.7.3.1");
+                        req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { oid },false));
+                        using (var cert=req.Create(ca.SubjectName,issuer,now.AddDays(-2),
+                            now.AddDays(mode=="expired"?-1:1),Guid.NewGuid().ToByteArray()))
+                        using (var chain=new X509Chain())
+                        {
+                            chain.ChainPolicy.ExtraStore.Add(ca);
+                            chain.ChainPolicy.RevocationMode=X509RevocationMode.NoCheck;
+                            Check(!chain.Build(cert) && chain.ChainElements.Count==2,"test CA is untrusted "+mode);
+                            var trust=new WireTrust("relay.invalid");
+                            Check(!trust.Verify(null,cert,chain,SslPolicyErrors.RemoteCertificateChainErrors),
+                                "application rejects non-public CA "+mode);
+                            bool valid=(bool)native.Invoke(null,new object[]{"relay.invalid",cert,chain,ca});
+                            Check(valid==(mode=="valid"),"Windows SSL chain policy "+mode);
+                            if (valid) Check(!(bool)native.Invoke(null,new object[]{"other.invalid",cert,chain,ca}),
+                                "Windows SSL policy checks hostname independently");
+                        }
+                    }
+                }
+            }
+        }
+
+        static void TrustBoundaries()
+        {
+            WindowsChain();
+            const SslPolicyErrors missing=SslPolicyErrors.RemoteCertificateChainErrors;
+            const X509ChainStatusFlags gap=X509ChainStatusFlags.PartialChain;
+            const X509ChainStatusFlags root=X509ChainStatusFlags.UntrustedRoot;
+            Check(WireTrust.MissingRootOnly(missing,gap) && WireTrust.MissingRootOnly(missing,root),
+                "missing public root triggers independent chain verification");
+            Check(!WireTrust.MissingRootOnly(missing,0) && !WireTrust.MissingRootOnly(SslPolicyErrors.None,gap),
+                "inconsistent TLS diagnostics rejected");
+            foreach (var err in new[]{SslPolicyErrors.RemoteCertificateNameMismatch,SslPolicyErrors.RemoteCertificateNotAvailable})
+                Check(!WireTrust.MissingRootOnly(missing|err,gap),err+" never eligible");
+            foreach (X509ChainStatusFlags status in Enum.GetValues(typeof(X509ChainStatusFlags)))
+            {
+                if (status==0 || status==gap || status==root) continue;
+                if (WireTrust.MissingRootOnly(missing,root|status)) throw new InvalidDataException("unsafe chain status "+status);
+            }
+            Check(true,"any additional chain error prevents alternate trust");
+            var policy=new WireTrust("relay.invalid");
+            using (var ca=WireTrust.PublicRoot())
+            using (var chain=new X509Chain())
+            {
+                Check(ca.Subject.Contains("ISRG Root X2") && ca.Subject==ca.Issuer,"bundled public CA integrity");
+                Check(!policy.Verify(null,null,chain,SslPolicyErrors.RemoteCertificateNotAvailable),"missing certificate rejected");
+                Check(!policy.Verify(null,ca,chain,missing),"empty chain rejected");
+                Check(!policy.Verify(null,ca,chain,SslPolicyErrors.RemoteCertificateNameMismatch),"name mismatch rejected");
+                Check(!WireTrust.VerifyPublicChain("relay.invalid",ca,chain),"CA alone cannot identify a relay");
+            }
+            // RFC 6455 section 1.3 handshake example.
+            const string key="dGhlIHNhbXBsZSBub25jZQ==";
+            var headers=new WebHeaderCollection { {"Upgrade","websocket"},{"Connection","keep-alive, Upgrade"},
+                {"Sec-WebSocket-Accept","s3pPLMBiTxaQ9kYGzzhZRbK+xOo="} };
+            Check(WireChannel.ValidUpgrade(101,headers,key),"platform upgrade challenge");
+            Check(!WireChannel.ValidUpgrade(200,headers,key) && !WireChannel.ValidUpgrade(302,headers,key),"redirect and ordinary responses refused");
+            Check(!WireChannel.ValidUpgrade(101,headers,key+"a"),"unrelated handshake rejected");
+            foreach (string header in new[]{"Connection","Upgrade","Sec-WebSocket-Accept","Sec-WebSocket-Extensions","Sec-WebSocket-Protocol"})
+            {
+                string old=headers[header];
+                headers[header]="not-negotiated";
+                Check(!WireChannel.ValidUpgrade(101,headers,key),"unexpected "+header+" refused");
+                if (old==null) headers.Remove(header);else headers[header]=old;
+            }
+        }
+
         static async Task Test(string path)
         {
+            TrustBoundaries();
+            var processPolicy=ServicePointManager.ServerCertificateValidationCallback;
             var id=WireIdentity.Invite();
             var join=WireIdentity.Join(id.Code);
             Check(!id.Code.Contains(id.Owner) && !join.IsOwner,"invitation excludes owner credential");
@@ -61,6 +154,7 @@ namespace TableClipImg
                 host=wait.Result;
                 guest=connect.Result;
                 Check(one==two && one.Length==6,"same confirmation number");
+                Check(ServicePointManager.ServerCertificateValidationCallback==processPolicy,"no process-wide certificate changes");
                 Check(host.Secret.SequenceEqual(guest.Secret) && !host.Secret.SequenceEqual(id.Secret),"rotated device key");
                 host.Save();
                 var stored=WireIdentity.Restore();

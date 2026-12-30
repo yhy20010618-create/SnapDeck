@@ -79,14 +79,17 @@ namespace TableClipImg
         internal async Task Run()
         {
             int delay=500;
+            string reported=null;
             while (!stop.IsCancellationRequested)
             {
+                string waiting="等待对方上线";
                 try
                 {
                     using (var session = new Session(this))
                     {
                         await session.Channel.Connect(identity,null,session.Token).ConfigureAwait(false);
                         delay=500;
+                        reported=null;
                         Status="已连接";
                         online=true;
                         AppLogger.Log("WIRE connected");
@@ -96,11 +99,18 @@ namespace TableClipImg
                 }
                 catch (Exception ex)
                 {
+                    var cert=ex as WireCertificateException;
+                    if (cert!=null && !stop.IsCancellationRequested)
+                    {
+                        waiting=WireTrust.Explain(cert.Message);
+                        if (reported!=cert.Message) AppLogger.Log("WIRE reconnect certificate "+cert.Message);
+                        reported=cert.Message;
+                    }
                     if (online && !stop.IsCancellationRequested) AppLogger.Log("WIRE disconnected "+ex.GetType().Name);
                 }
                 finally { online=false; }
                 if (stop.IsCancellationRequested) break;
-                Status="等待对方上线";
+                Status=waiting;
                 try { await Task.Delay(delay,stop.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
                 delay=Math.Min(5000,delay*2);

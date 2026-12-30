@@ -56,6 +56,7 @@ try {
         '/utf8output'
         "/win32icon:$icoPath"
         "/resource:$root\assets\icon\256.png,SnapDeck.png"
+        "/resource:$root\assets\isrg-root-x2.der,ISRGRootX2.der"
         "/out:$outExe"
         '/r:System.dll'
         '/r:System.Core.dll'
@@ -93,7 +94,7 @@ try {
         $args += $testFiles
     }
 
-    Write-Output "Building SnapDeck v3.4.1 ($outExe, WithTests=$WithTests) ..."
+    Write-Output "Building SnapDeck v3.4.2 ($outExe, WithTests=$WithTests) ..."
     & $csc @args
     if ($LASTEXITCODE -ne 0) {
         throw "csc failed with exit code $LASTEXITCODE"

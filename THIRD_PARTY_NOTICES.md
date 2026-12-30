@@ -10,6 +10,10 @@ SnapDeck 的源码许可仅覆盖项目自身有权授权的部分。第三方�
 | ONNX Runtime | 本机执行 OCR 模型，见[上游许可证](https://github.com/microsoft/onnxruntime/blob/main/LICENSE)及[第三方声明](https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt) |
 | Microsoft Visual C++ 运行库 | OCR 扩展包的运行依赖。请核对[微软再分发说明](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)。微软数字签名用于确认文件来源，分发权限需另行确认 |
 
+## ISRG Root X2
+
+随程序附带 Internet Security Research Group 发布的 [ISRG Root X2 自签名公开根证书](https://letsencrypt.org/certs/isrg-root-x2.der)，用于独立文件传输的证书链验证。[证书详情和信任期限](https://letsencrypt.org/certificates/)由签发机构公布。文件 `assets/isrg-root-x2.der` 的 SHA-256 为 `69729B8E15A86EFC177A57AFB7171DFC64ADD28C2FCA8CF1507E34453CCB1470`。
+
 ## Sniplite 1.6.2
 
 SnapDeck 开发时参考了 [Sniplite 1.6.2](https://github.com/MrTangLuyao/sniplite/tree/v1.6.2)。为保留上游署名和许可，仓库附有该版本的 [MIT 许可原文](docs/licenses/Sniplite-1.6.2-MIT.txt)。

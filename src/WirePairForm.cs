@@ -234,6 +234,7 @@ namespace TableClipImg
 
         static string Explain(Exception error,bool host)
         {
+            if (error is WireCertificateException) return WireTrust.Explain(error.Message);
             for (var ex=error;ex!=null;ex=ex.InnerException)
             {
                 var web=ex as WebException;
@@ -300,7 +301,7 @@ namespace TableClipImg
                 if (closed || active!=attempt) return;
                 var web=ex.GetBaseException() as WebException ?? ex.InnerException as WebException;
                 AppLogger.Log("WIRE pairing failed "+(owner?"owner ":"companion ")+ex.GetType().Name+
-                    (web==null?"":" "+web.Status.ToString()));
+                    (web==null?"":" "+web.Status.ToString())+(ex is WireCertificateException?" "+ex.Message:""));
                 Fail(Explain(ex,owner));
             }
             finally { attempt.Stop.Dispose(); }

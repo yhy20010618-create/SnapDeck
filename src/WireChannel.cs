@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.WebSockets;
 using Windows.Security.Cryptography;
 using IBuffer = Windows.Storage.Streams.IBuffer;
@@ -91,7 +92,9 @@ namespace TableClipImg
     // pair key is a bearer token. Each connection has new P-256 key material.
     internal sealed class WireChannel : IDisposable
     {
-        readonly ClientWebSocket socket = new ClientWebSocket();
+        WebSocket socket;
+        HttpWebResponse response;
+        static WireChannel() { WebSocket.RegisterPrefixes(); }
         readonly SemaphoreSlim writes = new SemaphoreSlim(1,1);
         CryptographicKey outbound, inbound;
         long sent, received;
@@ -111,6 +114,22 @@ namespace TableClipImg
 
         static string Hex(byte[] data) { return BitConverter.ToString(data).Replace("-","").ToLowerInvariant(); }
 
+        // .NET Framework's ws/wss request creator supplies a unique key and
+        // connection group. Validate the upgrade before handing its stream to
+        // the platform WebSocket implementation (RFC 6455 section 4.1).
+        internal static bool ValidUpgrade(int status,WebHeaderCollection headers,string key)
+        {
+            if (status!=101 || string.IsNullOrEmpty(key) ||
+                !string.Equals(headers["Upgrade"],"websocket",StringComparison.OrdinalIgnoreCase) ||
+                !Array.Exists((headers["Connection"]??"").Split(','),v=>string.Equals(v.Trim(),"Upgrade",StringComparison.OrdinalIgnoreCase)) ||
+                headers["Sec-WebSocket-Extensions"]!=null || headers["Sec-WebSocket-Protocol"]!=null) return false;
+            using (var sha=SHA1.Create())
+            {
+                byte[] challenge=Encoding.ASCII.GetBytes(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                return headers["Sec-WebSocket-Accept"]==Convert.ToBase64String(sha.ComputeHash(challenge));
+            }
+        }
+
         internal async Task<WireIdentity> Connect(WireIdentity id, Func<string,Task<bool>> confirm, CancellationToken token,
             Action listening=null)
         {
@@ -119,19 +138,44 @@ namespace TableClipImg
             UpdateManager.EnsureTlsConfigured();
             bool pairing = confirm != null;
             string access = Hex(Key(id.Secret,pairing?"join":"companion"));
-            socket.Options.SetRequestHeader("Authorization","Bearer "+(id.Owner ?? access));
+            var request=(HttpWebRequest)WebRequest.Create(id.Endpoint);
+            request.AllowAutoRedirect=false;
+            request.UseDefaultCredentials=false;
+            if (id.Endpoint.IsLoopback) request.Proxy=null;
+            var trust=new WireTrust(id.Endpoint.IdnHost);
+            if (id.Endpoint.Scheme=="wss") request.ServerCertificateValidationCallback=trust.Verify;
+            string key=request.Headers["Sec-WebSocket-Key"];
+            if (string.IsNullOrEmpty(key) || request.RequestUri.Scheme!=(id.Endpoint.Scheme=="wss"?"https":"http"))
+                throw new WebSocketException("Relay upgrade not available");
+            request.Headers["Authorization"]="Bearer "+(id.Owner ?? access);
             if (id.IsOwner)
             {
                 using (var sha = SHA256.Create())
-                    socket.Options.SetRequestHeader("X-SnapDeck-Permit",Hex(sha.ComputeHash(Encoding.ASCII.GetBytes(access))));
-                if (pairing) socket.Options.SetRequestHeader("X-SnapDeck-Invite","1");
+                    request.Headers["X-SnapDeck-Permit"]=Hex(sha.ComputeHash(Encoding.ASCII.GetBytes(access)));
+                if (pairing) request.Headers["X-SnapDeck-Invite"]="1";
             }
-            socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
-            socket.Options.Proxy = null;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 timeout.CancelAfter(12000);
-                await socket.ConnectAsync(id.Endpoint,timeout.Token).ConfigureAwait(false);
+                try
+                {
+                    using (timeout.Token.Register(request.Abort))
+                        response=(HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false);
+                    timeout.Token.ThrowIfCancellationRequested();
+                    if (!ValidUpgrade((int)response.StatusCode,response.Headers,key))
+                        throw new WebSocketException("Invalid relay upgrade");
+                    socket=WebSocket.CreateClientWebSocket(response.GetResponseStream(),null,16384,16384,
+                        TimeSpan.FromSeconds(15),false,WebSocket.CreateClientBuffer(16384,16384));
+                }
+                catch (WebException ex)
+                {
+                    // Close the stream while retaining the HTTP status for the
+                    // pairing dialog. Dispose would invalidate StatusCode.
+                    if (ex.Response!=null) ex.Response.Close();
+                    timeout.Token.ThrowIfCancellationRequested();
+                    if (trust.Failure!=null) throw new WireCertificateException(trust.Failure,ex);
+                    throw new WebSocketException("Relay connection failed",ex);
+                }
             }
             if (listening!=null) listening();
             if (await ReadFrame(token).ConfigureAwait(false)!=1 || input[0]!=1) throw new InvalidDataException();
@@ -251,6 +295,10 @@ namespace TableClipImg
             throw new InvalidDataException();
         }
 
-        public void Dispose() { socket.Abort(); socket.Dispose(); }
+        public void Dispose()
+        {
+            try { if (socket!=null) {socket.Abort();socket.Dispose();} }
+            finally { if (response!=null) response.Dispose(); }
+        }
     }
 }
