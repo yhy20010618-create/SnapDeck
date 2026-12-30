@@ -1025,7 +1025,7 @@ namespace TableClipImg
                 FileInfo fi = new FileInfo(filePath);
                 if (!fi.Exists || fi.Length < 0 || fi.Length > maxBytes) return null;
                 byte[] buf = new byte[65536];
-                using (var sha = SHA256.Create())
+                using (var sha = new SHA256Cng())
                 using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, share, 65536))
                 {
                     int read; long bytes = 0;

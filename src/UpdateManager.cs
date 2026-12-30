@@ -76,6 +76,7 @@ namespace TableClipImg
             "<RSAKeyValue><Modulus>0HRX9MgZBp9Qb1jPBXv3LJOgWNwWCNZc10lv747BQFE0V0q8rAs+ggmvbJdkixuslBuB4jnLqfn+0yVMXW/96F4fmvVgg2+oYr5Uqm+lxjnwPfzZbcrYRcyyGxLlGLdrQlbBBBpjXQFJJvylmd1sFzmiI9+QMp4so3egKsIaeCN64kIZ6N7+D+iRwyzUZUOuVgQqTpNcLnLRoaSjUugYidUeh3YDA+nPUR4REetl492kkO0a1ZHDXDaR/JU9sGupkI/aBe0kk7DSePpAfYdbsl22KscXxWXwJIhpqY7pvoMl/cy9UceNN4Gkm/Lg3muoB21MPwYO2CvyqnOkjTn3gQ==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>";
 
         public static readonly int[] DefaultLaunchBackoffMs = new int[] { 250, 600, 1200, 1800 };
+        private static readonly object TlsLock = new object();
         private static bool _tlsConfigured;
         private static int _checkInFlight;
 
@@ -87,7 +88,7 @@ namespace TableClipImg
         public static Version GetCurrentVersion()
         {
             try { Version v = Assembly.GetExecutingAssembly().GetName().Version; if (v != null) return v; } catch { }
-            return new Version(3, 4, 0, 0);
+            return new Version(3, 4, 1, 0);
         }
 
         public static string FormatShortVersion(Version v)
@@ -176,11 +177,14 @@ namespace TableClipImg
 
         public static void EnsureTlsConfigured()
         {
-            if (_tlsConfigured) return;
-            _tlsConfigured = true;
-            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
-            catch { try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { } }
-            ServicePointManager.Expect100Continue = false;
+            lock (TlsLock)
+            {
+                if (_tlsConfigured) return;
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
+                catch (NotSupportedException) { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; }
+                ServicePointManager.Expect100Continue = false;
+                _tlsConfigured = true;
+            }
         }
 
         public static void CleanupPostUpdateArtifacts(int waitForOldPid, string explicitOldExePath)

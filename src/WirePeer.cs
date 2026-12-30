@@ -210,7 +210,7 @@ namespace TableClipImg
                 var batch=item.Description;
                 var ready=answer=new Response {Id=item.Id};
                 await Channel.Send(batch.Manifest(),Token).ConfigureAwait(false);
-                var buffer=new byte[WireChannel.Chunk];
+                var buffer=WireBatch.Packet(WireOp.Data,item.Id,WireChannel.Chunk);
                 for (int i=0;i<item.Paths.Length;i++)
                 {
                     if (stale() || ready.Signal.Task.IsCompleted) break;
@@ -223,11 +223,15 @@ namespace TableClipImg
                         while (remaining>0 && !ready.Signal.Task.IsCompleted)
                         {
                             if (stale()) return false;
-                            int n=source.Read(buffer,0,(int)Math.Min(remaining,buffer.Length));
+                            int n=source.Read(buffer,17,(int)Math.Min(remaining,WireChannel.Chunk));
                             if (n==0) return false;
                             remaining-=n;
-                            var packet=WireBatch.Packet(WireOp.Data,item.Id,n);
-                            Buffer.BlockCopy(buffer,0,packet,17,n);
+                            var packet=buffer;
+                            if (n!=WireChannel.Chunk)
+                            {
+                                packet=new byte[n+17];
+                                Buffer.BlockCopy(buffer,0,packet,0,n+17);
+                            }
                             await Channel.Send(packet,Token).ConfigureAwait(false);
                         }
                     }

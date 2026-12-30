@@ -81,6 +81,18 @@ namespace TableClipImg
         static extern int GetShortPathName(string path,System.Text.StringBuilder output,int capacity);
         static void Negative(string drop)
         {
+            string encoded=Convert.ToBase64String(new byte[32]);
+            foreach (string invalid in new[] {"","SD1|","SD1|wss://example.invalid/x|a",new string('a',601),
+                "SD1|ws://example.invalid/x|"+encoded,"SD1|https://example.invalid|"+encoded,
+                "SD1|wss://user@example.invalid|"+encoded,"SD1|wss://example.invalid/x?y|"+encoded,
+                "SD1|wss://example.invalid/x#y|"+encoded,"SD1|wss://example.invalid/x|"+Convert.ToBase64String(new byte[31])})
+            {
+                try { WireIdentity.Join(invalid); }
+                catch (InvalidDataException) { continue; }
+                catch (FormatException) { continue; }
+                throw new InvalidDataException("unsafe invitation");
+            }
+            Check(true,"invalid, malformed, non-TLS or credentialed invitations rejected");
             var path=Path.Combine(drop,"test.bin");
             File.WriteAllBytes(path,new byte[128]);
             var id=Guid.NewGuid();
@@ -94,6 +106,20 @@ namespace TableClipImg
             catch (InvalidDataException) { traversal=true; }
             Check(traversal,"source traversal rejected");
             var manifest=src.Manifest();
+            foreach (int count in new[]{0,-1,RemoteFilePasteBridge.MaxFilesPerBatch+1})
+            {
+                var badCount=(byte[])manifest.Clone();
+                BitConverter.GetBytes(count).CopyTo(badCount,17);
+                Rejected(id,badCount,drop,"invalid count "+count);
+            }
+            Rejected(id,manifest.Take(manifest.Length-1).ToArray(),drop,"short checksum");
+            Rejected(id,manifest.Concat(new byte[]{1}).ToArray(),drop,"trailing byte");
+            src.Files.ActualFileSizes[0]=-1;
+            Rejected(id,src.Manifest(),drop,"negative length");
+            src.Files.ActualFileSizes[0]=0;
+            src.Files.Descriptors[0].RawFileName="empty.pptx";
+            Rejected(id,src.Manifest(),drop,"empty document");
+            src.Files.ActualFileSizes[0]=128;
             var data=WireBatch.Packet(WireOp.Data,id,128);
             using (var batch=WireBatch.Begin(id,manifest,drop))
             {
@@ -105,7 +131,7 @@ namespace TableClipImg
                 try { batch.Append(data); } catch (InvalidDataException) { excess=true; }
                 Check(excess,"excess bytes rejected");
             }
-            foreach (var name in new[]{"../a.bin","CON.bin","test.url","x:y.txt","x.lnk"})
+            foreach (var name in new[]{"../a.bin","CON.bin","test.url","x:y.txt","x.lnk","x\u202eexe.txt","x.search-ms"})
             {
                 src.Files.Descriptors[0].RawFileName=name;
                 bool denied=false;
@@ -115,10 +141,24 @@ namespace TableClipImg
             }
             src.Files.Descriptors[0].RawFileName="test.bin";
             src.Files.ActualFileSizes[0]=RemoteFilePasteBridge.MaxBatchTotalBytes+1;
-            bool huge=false;
-            try { using (var bad=WireBatch.Begin(id,src.Manifest(),drop)) {} }
-            catch (InvalidDataException) { huge=true; }
-            Check(huge && Directory.GetDirectories(drop).Length==0,"over-limit and clean failed batches");
+            Rejected(id,src.Manifest(),drop,"over 100 MiB");
+            var max=Enumerable.Repeat(path,RemoteFilePasteBridge.MaxFilesPerBatch).ToArray();
+            var many=WireBatch.Describe(id,max,()=>false);
+            many.Files.ActualFileSizes[0]=RemoteFilePasteBridge.MaxBatchTotalBytes-128L*(max.Length-1);
+            using (var batch=WireBatch.Begin(id,many.Manifest(),drop))
+                Check(batch.Files.LocalFilePaths.Distinct(StringComparer.OrdinalIgnoreCase).Count()==max.Length &&
+                    batch.Files.TotalBytes==RemoteFilePasteBridge.MaxBatchTotalBytes,"128 duplicate names exactly 100 MiB");
+            many.Files.ActualFileSizes[0]++;
+            Rejected(id,many.Manifest(),drop,"aggregate over 100 MiB");
+            Check(Directory.GetDirectories(drop).Length==0,"clean failed batches");
+        }
+
+        static void Rejected(Guid id,byte[] manifest,string drop,string name)
+        {
+            bool rejected=false;
+            try { using (var bad=WireBatch.Begin(id,manifest,drop)) {} }
+            catch (InvalidDataException) { rejected=true; }
+            Check(rejected,name+" rejected");
         }
 
         static async Task SendFiles(string path,string drop,WireIdentity host,WireIdentity guest,WireIdentity invitation)
@@ -154,6 +194,27 @@ namespace TableClipImg
                 Task b=pc.Run();
                 await Until(()=>cloud.Online && pc.Online);
                 Check(true,"authenticated connection");
+                var edges=new List<string>();
+                var rng=new Random(387);
+                foreach (int size in new[]{0,1,65535,65536,65537,131072,0})
+                {
+                    var data=new byte[size];
+                    rng.NextBytes(data);
+                    string edge=Path.Combine(drop,"edge"+edges.Count+".bin");
+                    File.WriteAllBytes(edge,data);
+                    edges.Add(edge);
+                }
+                foreach (var sender in new[]{cloud,pc})
+                {
+                    int previous=count;
+                    sender.Copy(edges,()=>false);
+                    await Until(()=>count>previous);
+                    await Until(()=>sender.Status=="对方已接收");
+                    Check(arrived.LocalFilePaths.Count==edges.Count && !edges.Where((p,i)=>
+                        !File.ReadAllBytes(p).SequenceEqual(File.ReadAllBytes(arrived.LocalFilePaths[i]))).Any(),
+                        (sender==cloud?"down":"up")+" short tails, full chunks and zero-length files");
+                    arrived.Discard();
+                }
                 using (var editor=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
                 {
                     foreach (var sender in new[]{cloud,pc})
@@ -202,6 +263,16 @@ namespace TableClipImg
                 cloud.Copy(new[]{other},()=>false);
                 await Until(()=>cloud.Status.StartsWith("未送达"));
                 Check(count==last,"local clipboard supersedes pending and retries");
+                var edited=Path.Combine(drop,"edited.bin");
+                File.WriteAllBytes(edited,bytes);
+                onBegin=()=>{
+                    var change=(byte[])bytes.Clone();
+                    change[0]^=1;
+                    File.WriteAllBytes(edited,change);
+                };
+                cloud.Copy(new[]{edited},()=>false);
+                await Until(()=>cloud.Status.StartsWith("未送达"));
+                Check(count==last,"editor changed same-length content during copy");
                 // Remove the receiving endpoint during the first chunk, reconnect
                 // with the paired identity and require the exact same selection.
                 onBegin=pc.Dispose;

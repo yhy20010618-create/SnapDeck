@@ -111,8 +111,12 @@ namespace TableClipImg
 
         static string Hex(byte[] data) { return BitConverter.ToString(data).Replace("-","").ToLowerInvariant(); }
 
-        internal async Task<WireIdentity> Connect(WireIdentity id, Func<string,Task<bool>> confirm, CancellationToken token)
+        internal async Task<WireIdentity> Connect(WireIdentity id, Func<string,Task<bool>> confirm, CancellationToken token,
+            Action listening=null)
         {
+            // A fresh .NET Framework process may still default to SSL 3 / TLS 1.0.
+            // Pairing and reconnects must work before any update request runs.
+            UpdateManager.EnsureTlsConfigured();
             bool pairing = confirm != null;
             string access = Hex(Key(id.Secret,pairing?"join":"companion"));
             socket.Options.SetRequestHeader("Authorization","Bearer "+(id.Owner ?? access));
@@ -129,8 +133,8 @@ namespace TableClipImg
                 timeout.CancelAfter(12000);
                 await socket.ConnectAsync(id.Endpoint,timeout.Token).ConfigureAwait(false);
             }
-            byte[] joined = await ReadFrame(token).ConfigureAwait(false);
-            if (joined.Length != 1 || joined[0] != 1) throw new InvalidDataException();
+            if (listening!=null) listening();
+            if (await ReadFrame(token).ConfigureAwait(false)!=1 || input[0]!=1) throw new InvalidDataException();
             byte[] root;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
             using (var local = new ECDiffieHellmanCng(256))
@@ -140,9 +144,11 @@ namespace TableClipImg
                 local.HashAlgorithm = CngAlgorithm.Sha256;
                 var pub = local.Key.Export(CngKeyBlobFormat.EccPublicBlob);
                 await WriteFrame(pub,timeout.Token).ConfigureAwait(false);
-                var remote = await ReadFrame(timeout.Token).ConfigureAwait(false);
-                if (remote.Length != 72 || BitConverter.ToUInt32(remote,0) != 0x314b4345 ||
-                    BitConverter.ToUInt32(remote,4) != 32) throw new InvalidDataException();
+                if (await ReadFrame(timeout.Token).ConfigureAwait(false)!=72 ||
+                    BitConverter.ToUInt32(input,0)!=0x314b4345 || BitConverter.ToUInt32(input,4)!=32)
+                    throw new InvalidDataException();
+                var remote=new byte[72];
+                Buffer.BlockCopy(input,0,remote,0,72);
                 using (var peer = CngKey.Import(remote,CngKeyBlobFormat.EccPublicBlob))
                     root = Key(id.Secret,pairing?"enrol":"session",local.DeriveKeyMaterial(peer),
                         id.IsOwner?pub:remote,id.IsOwner?remote:pub);
@@ -185,6 +191,7 @@ namespace TableClipImg
             return Pack(nonce);
         }
 
+        byte[] writeBuffer;
         internal async Task Send(byte[] message, CancellationToken token)
         {
             await writes.WaitAsync(token).ConfigureAwait(false);
@@ -192,26 +199,34 @@ namespace TableClipImg
             {
                 var box = CryptographicEngine.EncryptAndAuthenticate(outbound,Pack(message),
                     Nonce(checked(++sent)),null);
-                var wire = new byte[box.EncryptedData.Length+16];
-                Unpack(box.AuthenticationTag).CopyTo(wire,0);
-                Unpack(box.EncryptedData).CopyTo(wire,16);
+                // The writer semaphore owns this buffer until SendAsync completes.
+                int length=checked((int)box.EncryptedData.Length+16);
+                if (writeBuffer==null || writeBuffer.Length<length) writeBuffer=new byte[length];
+                Unpack(box.AuthenticationTag).CopyTo(writeBuffer,0);
+                Unpack(box.EncryptedData).CopyTo(writeBuffer,16);
                 using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
                 {
                     timeout.CancelAfter(20000);
-                    await WriteFrame(wire,timeout.Token).ConfigureAwait(false);
+                    await socket.SendAsync(new ArraySegment<byte>(writeBuffer,0,length),
+                        WebSocketMessageType.Binary,true,timeout.Token).ConfigureAwait(false);
                 }
             }
             finally { writes.Release(); }
         }
 
+        readonly byte[] tag = new byte[16];
+        byte[] fullChunk;
         internal async Task<byte[]> Read(CancellationToken token)
         {
-            byte[] wire = await ReadFrame(token).ConfigureAwait(false);
-            if (wire.Length < 17) throw new InvalidDataException();
-            var tag = new byte[16];
-            var body = new byte[wire.Length-16];
-            Buffer.BlockCopy(wire,0,tag,0,16);
-            Buffer.BlockCopy(wire,16,body,0,body.Length);
+            int length = await ReadFrame(token).ConfigureAwait(false);
+            if (length < 17) throw new InvalidDataException();
+            // Read has one consumer. Only reuse an exact-length ciphertext array
+            // so a short tail can never include bytes from the previous frame.
+            var body = length-16==Chunk+17
+                ? (fullChunk ?? (fullChunk=new byte[Chunk+17]))
+                : new byte[length-16];
+            Buffer.BlockCopy(input,0,tag,0,16);
+            Buffer.BlockCopy(input,16,body,0,body.Length);
             return Unpack(CryptographicEngine.DecryptAndAuthenticate(inbound,Pack(body),
                 Nonce(checked(++received)),Pack(tag),null));
         }
@@ -222,7 +237,7 @@ namespace TableClipImg
         }
 
         readonly byte[] input = new byte[FrameLimit];
-        async Task<byte[]> ReadFrame(CancellationToken token)
+        async Task<int> ReadFrame(CancellationToken token)
         {
             int pos = 0;
             while (pos < input.Length)
@@ -231,9 +246,7 @@ namespace TableClipImg
                 if (packet.MessageType != WebSocketMessageType.Binary) throw new EndOfStreamException();
                 pos += packet.Count;
                 if (!packet.EndOfMessage) continue;
-                var data = new byte[pos];
-                Buffer.BlockCopy(input,0,data,0,pos);
-                return data;
+                return pos;
             }
             throw new InvalidDataException();
         }
