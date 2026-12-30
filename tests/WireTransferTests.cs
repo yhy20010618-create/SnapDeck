@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
@@ -171,10 +172,128 @@ namespace TableClipImg
             finally { if (Directory.Exists(drop)) RemoteFilePasteBridge.SafeDeleteDirectory(drop); }
         }
 
+        static void CryptoAndCompressionBoundaries(string drop)
+        {
+            byte[] key = new byte[32];
+            new Random(91).NextBytes(key);
+            byte[] plain = Encoding.UTF8.GetBytes("SnapDeck AES-256-GCM BCrypt <-> WinRT cross-verification payload!");
+            byte[] wire = new byte[AesGcmCng.TagBytes + plain.Length];
+            Buffer.BlockCopy(plain, 0, wire, AesGcmCng.TagBytes, plain.Length);
+            var pin = System.Runtime.InteropServices.GCHandle.Alloc(wire, System.Runtime.InteropServices.GCHandleType.Pinned);
+            try
+            {
+                using (var cng = new AesGcmCng(key))
+                {
+                    cng.EncryptInPlace(pin.AddrOfPinnedObject(), plain.Length, 77L);
+                    var winrtAlg = Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider.OpenAlgorithm(
+                        Windows.Security.Cryptography.Core.SymmetricAlgorithmNames.AesGcm);
+                    var winrtKey = winrtAlg.CreateSymmetricKey(Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(key));
+                    byte[] nonce = new byte[12];
+                    Buffer.BlockCopy(BitConverter.GetBytes(77L), 0, nonce, 4, 8);
+                    byte[] tag = wire.Take(16).ToArray();
+                    byte[] body = wire.Skip(16).ToArray();
+                    var decBuf = Windows.Security.Cryptography.Core.CryptographicEngine.DecryptAndAuthenticate(
+                        winrtKey,
+                        Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(body),
+                        Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(nonce),
+                        Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(tag),
+                        null);
+                    byte[] winrtPlain;
+                    Windows.Security.Cryptography.CryptographicBuffer.CopyToByteArray(decBuf, out winrtPlain);
+                    Check(winrtPlain.SequenceEqual(plain), "BCrypt encrypt matches WinRT AES-GCM");
+
+                    // Encrypt via WinRT and decrypt in-place via BCrypt
+                    Buffer.BlockCopy(BitConverter.GetBytes(78L), 0, nonce, 4, 8);
+                    var box = Windows.Security.Cryptography.Core.CryptographicEngine.EncryptAndAuthenticate(
+                        winrtKey,
+                        Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(plain),
+                        Windows.Security.Cryptography.CryptographicBuffer.CreateFromByteArray(nonce),
+                        null);
+                    byte[] boxTag, boxBody;
+                    Windows.Security.Cryptography.CryptographicBuffer.CopyToByteArray(box.AuthenticationTag, out boxTag);
+                    Windows.Security.Cryptography.CryptographicBuffer.CopyToByteArray(box.EncryptedData, out boxBody);
+                    Buffer.BlockCopy(boxTag, 0, wire, 0, 16);
+                    Buffer.BlockCopy(boxBody, 0, wire, 16, boxBody.Length);
+                    int n = cng.DecryptInPlace(pin.AddrOfPinnedObject(), wire.Length, 78L);
+                    Check(n == plain.Length && wire.Skip(16).Take(n).SequenceEqual(plain), "WinRT encrypt matches BCrypt AES-GCM");
+
+                    // Tampered tag or wrong counter must fail authentication
+                    Buffer.BlockCopy(boxTag, 0, wire, 0, 16);
+                    Buffer.BlockCopy(boxBody, 0, wire, 16, boxBody.Length);
+                    bool wrongCounterRejected = false;
+                    try { cng.DecryptInPlace(pin.AddrOfPinnedObject(), wire.Length, 79L); }
+                    catch (CryptographicException) { wrongCounterRejected = true; }
+                    Check(wrongCounterRejected, "AES-GCM wrong counter rejected");
+
+                    Buffer.BlockCopy(boxTag, 0, wire, 0, 16);
+                    Buffer.BlockCopy(boxBody, 0, wire, 16, boxBody.Length);
+                    wire[0] ^= 0x80;
+                    bool badTagRejected = false;
+                    try { cng.DecryptInPlace(pin.AddrOfPinnedObject(), wire.Length, 78L); }
+                    catch (CryptographicException) { badTagRejected = true; }
+                    Check(badTagRejected, "AES-GCM tampered tag rejected");
+                }
+            }
+            finally { pin.Free(); }
+
+            // 0-byte file with wrong SHA-256 in manifest must fail Verify
+            string emptyPath = Path.Combine(drop, "zero.txt");
+            File.WriteAllBytes(emptyPath, new byte[0]);
+            var zeroId = Guid.NewGuid();
+            var zeroSrc = WireBatch.Describe(zeroId, new[] { emptyPath }, () => false);
+            zeroSrc.Files.ActualFileSha256s[0] = new string('0', 64);
+            using (var badZero = WireBatch.Begin(zeroId, zeroSrc.Manifest(), drop))
+                Check(!badZero.Verify(() => false), "zero-byte bogus manifest checksum rejected");
+
+            // Oversized Deflate frame (zip-bomb exceeding declared file size) must be rejected
+            string smallTarget = Path.Combine(drop, "small.txt");
+            File.WriteAllBytes(smallTarget, Encoding.ASCII.GetBytes("hello"));
+            var bombId = Guid.NewGuid();
+            var bombDesc = WireBatch.Describe(bombId, new[] { smallTarget }, () => false);
+            byte[] bombFrame;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write(WireBatch.Packet(WireOp.DataDeflate, bombId), 0, 17);
+                using (var ds = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, true))
+                {
+                    byte[] overshoot = new byte[1024];
+                    ds.Write(overshoot, 0, overshoot.Length);
+                }
+                bombFrame = ms.ToArray();
+            }
+            using (var recv = WireBatch.Begin(bombId, bombDesc.Manifest(), drop))
+            {
+                bool bombRejected = false;
+                try { recv.AppendFrame(new ArraySegment<byte>(bombFrame, 0, bombFrame.Length), true, WireChannel.FastChunk, true); }
+                catch (InvalidDataException) { bombRejected = true; }
+                Check(bombRejected, "oversized deflate payload rejected");
+                bool unnegotiatedRejected = false;
+                try { recv.AppendFrame(new ArraySegment<byte>(bombFrame, 0, bombFrame.Length), true, WireChannel.Chunk, false); }
+                catch (InvalidDataException) { unnegotiatedRejected = true; }
+                Check(unnegotiatedRejected, "unnegotiated deflate frame rejected");
+            }
+            File.Delete(emptyPath);
+            File.Delete(smallTarget);
+
+            // Actionable rejection diagnostics
+            Check(WireBatch.ExplainReject(Enumerable.Repeat("C:\\x.txt", 129).ToList()).Contains("128"), "explain >128 files");
+            string emptyDoc = Path.Combine(drop, "blank.pptx");
+            File.WriteAllBytes(emptyDoc, new byte[0]);
+            Check(WireBatch.ExplainReject(new[] { emptyDoc }).Contains("文档为空"), "explain empty office doc");
+            File.Delete(emptyDoc);
+            string lnk = Path.Combine(drop, "bad.lnk");
+            File.WriteAllBytes(lnk, new byte[] { 1 });
+            Check(WireBatch.ExplainReject(new[] { lnk }).Contains("快捷方式"), "explain shortcut rejection");
+            File.Delete(lnk);
+            Check(WireBatch.ExplainReject(new[] { Path.Combine(drop, "missing.txt") }).Contains("不存在"), "explain missing file");
+            Check(Directory.GetDirectories(drop).Length == 0, "clean crypto and deflate test directories");
+        }
+
         [System.Runtime.InteropServices.DllImport("kernel32.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
         static extern int GetShortPathName(string path,System.Text.StringBuilder output,int capacity);
         static void Negative(string drop)
         {
+            CryptoAndCompressionBoundaries(drop);
             string encoded=Convert.ToBase64String(new byte[32]);
             foreach (string invalid in new[] {"","SD1|","SD1|wss://example.invalid/x|a",new string('a',601),
                 "SD1|ws://example.invalid/x|"+encoded,"SD1|https://example.invalid|"+encoded,
@@ -309,6 +428,27 @@ namespace TableClipImg
                         (sender==cloud?"down":"up")+" short tails, full chunks and zero-length files");
                     arrived.Discard();
                 }
+                // Compressible multi-file coalesced batch + wake/network ReconnectNow recovery
+                var csvA = Path.Combine(drop, "orders_a.csv");
+                var csvB = Path.Combine(drop, "orders_b.log");
+                string csvText = string.Concat(Enumerable.Repeat("2026-12-30,SnapDeck,FastDeflate,ShanghaiRelay,200Mbps,OK\r\n", 3200));
+                File.WriteAllText(csvA, csvText, Encoding.UTF8);
+                File.WriteAllText(csvB, csvText + "tail", Encoding.UTF8);
+                foreach (var sender in new[] { cloud, pc })
+                {
+                    int prev = count;
+                    sender.Copy(new[] { csvA, csvB }, () => false);
+                    await Until(() => count > prev);
+                    await Until(() => sender.Status == "对方已接收");
+                    Check(arrived.LocalFilePaths.Count == 2 &&
+                        File.ReadAllText(arrived.LocalFilePaths[0], Encoding.UTF8) == csvText &&
+                        File.ReadAllText(arrived.LocalFilePaths[1], Encoding.UTF8) == csvText + "tail",
+                        (sender == cloud ? "down" : "up") + " coalesced deflate batch");
+                    arrived.Discard();
+                }
+                cloud.ReconnectNow();
+                await Until(() => cloud.Online && pc.Online);
+                Check(true, "instant reconnect after sleep or network switch");
                 using (var editor=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
                 {
                     foreach (var sender in new[]{cloud,pc})

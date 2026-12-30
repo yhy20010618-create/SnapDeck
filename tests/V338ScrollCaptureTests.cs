@@ -195,7 +195,7 @@ namespace TableClipImg
                         GraphicsState cell = g.Save();
                         g.TranslateTransform(wx, wy);
                         g.RotateTransform(-24f);
-                        g.DrawString("2026-12-22\n10.10.181.147\n20-7B-D2-BC-24-B3\nCM-pifanwei", wmFont, wmBrush, 0f, 0f);
+                        g.DrawString("2026-12-22\n192.0.2.147\n00-53-00-BC-24-B3\nDEMO-USER01", wmFont, wmBrush, 0f, 0f);
                         g.Restore(cell);
                     }
                 }

@@ -1012,6 +1012,9 @@ namespace TableClipImg
                     items[i].ContentSha256 = sha;
         }
 
+        [ThreadStatic] private static byte[] _tlsHashBuffer;
+        [ThreadStatic] private static SHA256Cng _tlsSha256;
+
         internal static string TryComputeFileSha256Hex(string filePath, long maxBytes = MaxBatchTotalBytes)
         {
             return TryComputeFileSha256Hex(filePath, maxBytes, FileShare.ReadWrite | FileShare.Delete);
@@ -1024,9 +1027,11 @@ namespace TableClipImg
             {
                 FileInfo fi = new FileInfo(filePath);
                 if (!fi.Exists || fi.Length < 0 || fi.Length > maxBytes) return null;
-                byte[] buf = new byte[65536];
-                using (var sha = new SHA256Cng())
-                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, share, 65536))
+                byte[] buf = _tlsHashBuffer ?? (_tlsHashBuffer = new byte[StreamChunkBytes]);
+                SHA256Cng sha = _tlsSha256;
+                if (sha == null) _tlsSha256 = sha = new SHA256Cng();
+                else sha.Initialize();
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, share, 4096, FileOptions.SequentialScan))
                 {
                     int read; long bytes = 0;
                     while ((read = fs.Read(buf, 0, buf.Length)) > 0)
@@ -1040,10 +1045,10 @@ namespace TableClipImg
                     return BytesToLowerHex(sha.Hash);
                 }
             }
-            catch { return null; }
+            catch { _tlsSha256 = null; return null; }
         }
 
-        private static string BytesToLowerHex(byte[] hash)
+        internal static string BytesToLowerHex(byte[] hash)
         {
             if (hash == null || hash.Length == 0) return null;
             char[] c = new char[hash.Length * 2];
@@ -2710,7 +2715,13 @@ namespace TableClipImg
 
         public static string FormatTrayStatusText(IList<string> paths, long totalBytes, long elapsedMs)
         {
-            return string.Format("跨机原文件 {0} 个 · {1} ({2}ms)", paths != null ? paths.Count : 0, FormatHumanSize(totalBytes), elapsedMs);
+            int n = paths != null ? paths.Count : 0;
+            if (totalBytes >= 65536 && elapsedMs > 0)
+            {
+                double mbps = (totalBytes / 1000000.0) / (elapsedMs / 1000.0);
+                return string.Format("跨机原文件 {0} 个 · {1} ({2:0.0}MB/s)", n, FormatHumanSize(totalBytes), mbps);
+            }
+            return string.Format("跨机原文件 {0} 个 · {1} ({2}ms)", n, FormatHumanSize(totalBytes), elapsedMs);
         }
 
         private static string FormatHumanSize(long bytes)

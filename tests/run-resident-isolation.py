@@ -75,7 +75,7 @@ def isolate(name, s):
         s = s.replace('return GetProcessNameFromWindow(Win32Native.GetForegroundWindow());', 'return ResidentFakes.Foreground;')
     if name == 'TrayAppContext':
         s = body(s, 'Task<bool> OnWireUi(', 'return work();')
-        s = s.replace('Win32Native.OpenClipboardRetry(_listener.Handle,1,0)', 'Win32Native.OpenClipboardRetry(IntPtr.Zero,1,0)')
+        s = s.replace('Win32Native.OpenClipboardRetry(_listener.Handle,', 'Win32Native.OpenClipboardRetry(IntPtr.Zero,')
         s = s.replace('_trayIcon.ShowBalloonTip(', 'ResidentTableTests.Balloon(')
         s = s.replace('Task.Delay(TsvGraceMs)', 'ResidentTableTests.Delay(TsvGraceMs)')
         s = s.replace('FastGdiTableRenderer.RenderTableHtml(htmlCopy,', 'ResidentTableTests.Render(htmlCopy,')
@@ -164,7 +164,7 @@ def main():
     p.add_argument('--baseline', type=Path)
     p.add_argument('--bench', action='store_true')
     args = p.parse_args()
-    with tempfile.TemporaryDirectory(prefix='ResidentIsolation-') as td:
+    with tempfile.TemporaryDirectory(prefix='RI-') as td:
         tmp = Path(td)
         os.environ['TEMP'] = os.environ['TMP'] = str(tmp)
         if args.baseline:

@@ -5,17 +5,31 @@ import hmac
 import logging
 import os
 import re
+import socket
 import sys
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 HEX = re.compile(r"[a-f0-9]{64}")
-LIMIT = 128 * 1024
+LIMIT = 512 * 1024
+TIMEOUT_CTX = getattr(asyncio, "timeout", None)
 
 
 def digest(value):
     return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
+def tune_socket(ws):
+    transport = getattr(ws, "transport", None)
+    if transport is None:
+        return
+    raw = transport.get_extra_info("socket")
+    if raw is not None:
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
 
 class Relay:
@@ -37,6 +51,7 @@ class Relay:
             if not header.startswith("Bearer ") or not HEX.fullmatch(header[7:]):
                 return denied()
             actual = digest(header[7:])
+            ws.v2 = req.headers.get("X-SnapDeck-Wire") == "2"
             if hmac.compare_digest(actual, self.owner_hash):
                 permit = req.headers["X-SnapDeck-Permit"]
                 if not HEX.fullmatch(permit) or self.owner is not None:
@@ -54,6 +69,7 @@ class Relay:
         return None
 
     async def connect(self, ws):
+        tune_socket(ws)
         # Recheck the slot after the handshake to close simultaneous joins.
         if ws.parent is None:
             if self.owner is not None:
@@ -75,7 +91,8 @@ class Relay:
         self.peer = ws
         tasks = []
         try:
-            await asyncio.gather(host.send(b"\x01"), ws.send(b"\x01"))
+            greeting = b"\x02" if (getattr(host, "v2", False) and getattr(ws, "v2", False)) else b"\x01"
+            await asyncio.gather(host.send(greeting), ws.send(greeting))
             tasks = [asyncio.create_task(self.forward(host, ws)),
                      asyncio.create_task(self.forward(ws, host))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -96,7 +113,11 @@ class Relay:
         async for frame in src:
             if not isinstance(frame, bytes) or not frame:
                 return
-            await asyncio.wait_for(dst.send(frame), 20)
+            if TIMEOUT_CTX is not None:
+                async with TIMEOUT_CTX(20):
+                    await dst.send(frame)
+            else:
+                await asyncio.wait_for(dst.send(frame), 20)
 
 
 async def main():
@@ -105,7 +126,8 @@ async def main():
     logging.disable(logging.CRITICAL)
     async with serve(relay.connect, "127.0.0.1", int(sys.argv[1]), process_request=relay.authorize,
                      compression=None, open_timeout=6, close_timeout=2, max_size=LIMIT,
-                     max_queue=8, ping_interval=15, ping_timeout=30, server_header=None) as server:
+                     max_queue=32, write_limit=262144, ping_interval=10, ping_timeout=15,
+                     server_header=None) as server:
         print("ready", server.sockets[0].getsockname()[1], flush=True)
         await asyncio.Future()
 

@@ -1367,6 +1367,7 @@ namespace TableClipImg
             SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
             SystemEvents.SessionSwitch += OnSessionSwitch;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
 
             UpdateUiState(_settings.Enabled ? "就绪" : "已暂停");
             AppLogger.Log(string.Format("SnapDeck {0} ready in {1}ms (capture={2}, table={3}, pptAndFileBridge={4}, cloudGuest={5}, cloudSession={6}, keyGuard={7}, rawInput={8}, remoteBypass={9}, ppocr={10}, nameChangeHook=False).",
@@ -1711,11 +1712,18 @@ namespace TableClipImg
         public void ShowSettingsDialog()
         {
             if (_activeSettingsForm != null && !_activeSettingsForm.IsDisposed) { _activeSettingsForm.BringToFront(); _activeSettingsForm.Activate(); return; }
-            _activeSettingsForm = new SettingsForm(_settings, _hotkeys, ApplyRuntimeSettings, async delegate { await CheckForUpdatesAsync(true); });
+            _activeSettingsForm = new SettingsForm(_settings, _hotkeys, ApplyRuntimeSettings,
+                async delegate { await CheckForUpdatesAsync(true); }, null, ManageWire, GetWorkbenchWireLabel);
             _activeSettingsForm.FormClosed += delegate { _activeSettingsForm = null; };
             _activeSettingsForm.Show();
             _activeSettingsForm.BringToFront();
             _activeSettingsForm.Activate();
+        }
+
+        private string GetWorkbenchWireLabel()
+        {
+            if (_wire != null) return _wire.Online ? "已连接" : "等待连接";
+            return _paired ? "管理配对" : "配对电脑";
         }
 
         internal static bool StopTableDebounceOnPause(bool enabled, System.Windows.Forms.Timer debounceTimer, bool timersDisposed, ref bool hasCapturedSource, ref bool pendingRetry)
@@ -1738,8 +1746,17 @@ namespace TableClipImg
         }
 
         WirePeer _wire;
-        bool _paired, _provisioned;
+        bool _paired, _provisioned, _wireEarlyPasteNotified;
         uint _wirePrevious, _wireExpected, _wireOffered;
+
+        private static bool IsRemoteTransportFileClipboard(string ownerProc, bool hasVirtualFile)
+        {
+            if (Win32Native.CountClipboardFormats() == 0 &&
+                (string.IsNullOrEmpty(ownerProc) || NativeClipboard.IsRemoteClipboardOwner(ownerProc)))
+                return true;
+            return NativeClipboard.IsRemoteDesktopClipboardOwner(ownerProc) &&
+                (hasVirtualFile || NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP));
+        }
 
         private void ConfigureFileLink()
         {
@@ -1768,6 +1785,7 @@ namespace TableClipImg
         {
             var peer=_wire;
             _wire=null;
+            _wireEarlyPasteNotified=false;
             RemoteFilePasteBridge.IndependentFiles=false;
             _wireExpected=_wirePrevious=_wireOffered=0;
             if (peer!=null) peer.Dispose();
@@ -1777,8 +1795,9 @@ namespace TableClipImg
         {
             if (_paired)
             {
-                string state=_wire==null?"已暂停或配对信息不可用":_wire.Status;
-                if (MessageBox.Show("当前状态　"+state+"\n\n解除后，这台电脑将停止独立文件传输。重新连接需要新邀请。\n\n现在解除配对吗？",
+                string detail = _wire == null ? "已暂停或配对信息不可用" :
+                    (!string.IsNullOrEmpty(_wire.LastTransferMetric) ? (_wire.Status + "（最近传输：" + _wire.LastTransferMetric + "）") : _wire.Status);
+                if (MessageBox.Show("当前状态　"+detail+"\n\n解除后，这台电脑将停止独立文件传输。重新连接需要新邀请。\n\n现在解除配对吗？",
                     "SnapDeck · 独立文件传输",MessageBoxButtons.YesNo,MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
                 try { File.Delete(Path.Combine(AppSettings.DataDir,WireIdentity.PairName)); }
@@ -1796,6 +1815,7 @@ namespace TableClipImg
             CancelPendingRemoteVirtualFileDispatch();
             CancelPendingLockedFileShadow();
             ConfigureFileLink();
+            if (_activeSettingsForm != null && !_activeSettingsForm.IsDisposed) _activeSettingsForm.RefreshStatus();
             UpdateUiState(_paired?"独立文件传输已配对":"已解除配对");
         }
 
@@ -1816,9 +1836,10 @@ namespace TableClipImg
         Task BeginWireDelivery()
         {
             return OnWireUi(delegate {
+                _wireEarlyPasteNotified = false;
                 // Retire only our own previous delivery. Never empty an unrelated copy.
                 if (_wirePrevious!=0 && NativeClipboard.GetOwnedSequence(_listener.Handle)==_wirePrevious &&
-                    Win32Native.OpenClipboardRetry(_listener.Handle,1,0))
+                    Win32Native.OpenClipboardRetry(_listener.Handle,4,8))
                 {
                     _isWritingOwnClipboard=true;
                     try
@@ -1838,9 +1859,11 @@ namespace TableClipImg
         {
             return OnWireUi(async delegate {
                 uint expected=NativeClipboard.GetClipboardSequenceNumber();
+                string liveOwner = NativeClipboard.GetClipboardOwnerProcessName();
                 if (stale() || expected==0 || (expected!=_wireExpected &&
-                    !(NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName()) &&
-                    PptClipboardBridge.HasIncomingRemoteVirtualFile()))) return false;
+                    !(NativeClipboard.IsRemoteDesktopClipboardOwner(liveOwner) &&
+                    (PptClipboardBridge.HasIncomingRemoteVirtualFile() ||
+                     NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP))))) return false;
                 CancelPendingRemoteVirtualFileDispatch();
                 CancelPendingRemoteImagePrefetch();
                 Func<bool> current=()=>!stale() && !_timersDisposed && _wire!=null && _settings.Enabled &&
@@ -1851,6 +1874,11 @@ namespace TableClipImg
                 _remoteFileBridgeCount++;
                 RemoteFilePasteBridge.RecordMaterializedRemoteFiles(files.Descriptors,files.ActualFileSizes,files.ActualFileSha256s);
                 UpdateUiState(RemoteFilePasteBridge.FormatTrayStatusText(files.LocalFilePaths,files.TotalBytes,files.ElapsedMs));
+                if (_wireEarlyPasteNotified)
+                {
+                    _wireEarlyPasteNotified = false;
+                    AppleHudToast.ShowNear(RemoteFilePasteBridge.FormatReadyToastText(files.LocalFilePaths, files.TotalBytes) + "，请再按 Ctrl+V", Cursor.Position);
+                }
                 RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
                 return true;
             });
@@ -1903,6 +1931,12 @@ namespace TableClipImg
             if (e.Mode == PowerModes.Resume) HealAfterSystemResume("power-resume");
         }
 
+        private void OnNetworkAddressChanged(object sender, EventArgs e)
+        {
+            var peer = _wire;
+            if (!_exiting && !_timersDisposed && peer != null) peer.ReconnectNow();
+        }
+
         private void HealAfterSystemResume(string reason)
         {
             if (_timersDisposed || _exiting) return;
@@ -1918,6 +1952,7 @@ namespace TableClipImg
             _keyGuard.OnSessionOrPowerEvent(reason);
             _hotkeys.RefreshCurrentForeground();
             _hotkeys.ReattachAll();
+            if (_wire != null) _wire.ReconnectNow();
             AppLogger.Log("Self-healed listeners, hotkeys & key guard after " + reason);
         }
 
@@ -2083,7 +2118,16 @@ namespace TableClipImg
             var receivePptx = new ToolStripMenuItem("校验接收 PPTX", null, delegate { ReceiveVerifiedPptxAsync(); });
             var independent=new ToolStripMenuItem("独立文件传输",null,delegate { ManageWire(); });
             menu.Opening += delegate {
-                independent.Text="独立文件传输  ·  "+(_wire!=null?_wire.Status:_paired?"管理配对":"配对电脑…");
+                string wireText;
+                if (_wire != null)
+                {
+                    wireText = !string.IsNullOrEmpty(_wire.LastTransferMetric) &&
+                        (_wire.Status == "已连接" || _wire.Status == "对方已接收" || _wire.Status.StartsWith("已接收 "))
+                        ? (_wire.Status + "（" + _wire.LastTransferMetric + "）")
+                        : _wire.Status;
+                }
+                else wireText = _paired ? "管理配对" : "配对电脑…";
+                independent.Text = "独立文件传输  ·  " + wireText;
                 revealCopy.Visible = CurrentShadowFolder() != null;
                 receivePptx.Visible = CanReceivePptx();
             };
@@ -2277,6 +2321,15 @@ namespace TableClipImg
                 }
                 else if (kind == PasteIntentKind.PasteChord)
                 {
+                    if (_wire != null && _wire.IsReceiving)
+                    {
+                        _wireEarlyPasteNotified = true;
+                        int pct = _wire.ReceivePercent;
+                        AppleHudToast.ShowNear(pct > 0
+                            ? ("跨机文件正在加密接收（" + pct + "%），就绪后将提示再按 Ctrl+V")
+                            : "跨机文件正在加密接收，就绪后将提示再按 Ctrl+V", Cursor.Position);
+                        return;
+                    }
                     if (ShowPendingFileWarning()) return;
                     TryCommitOrAcceleratePasteChord();
                     NotifyPendingFilePaste();
@@ -2434,8 +2487,7 @@ namespace TableClipImg
             // A transport may clear the clipboard and advertise the descriptor and stream
             // separately. Only a populated, unrelated copy ends the file echo window.
             bool incomingFile = PptClipboardBridge.HasIncomingRemoteVirtualFile();
-            if (_wire!=null && !((incomingFile || NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP)) &&
-                NativeClipboard.IsRemoteDesktopClipboardOwner(ownerNow))) _wire.LocalChange();
+            if (_wire!=null && !IsRemoteTransportFileClipboard(ownerNow, incomingFile)) _wire.LocalChange();
             if (!incomingFile && !NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP) &&
                 !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILEDESCRIPTORW) &&
                 !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILECONTENTS) &&
@@ -4834,6 +4886,7 @@ namespace TableClipImg
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
             DisposeTimersOnce();
             if (_activeUpdateDialog != null && !_activeUpdateDialog.IsDisposed) { try { _activeUpdateDialog.Close(); } catch { } }
             if (_activeSettingsForm != null && !_activeSettingsForm.IsDisposed) { try { _activeSettingsForm.Close(); } catch { } }

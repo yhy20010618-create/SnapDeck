@@ -9,18 +9,19 @@ using System.Windows.Forms;
 
 namespace TableClipImg
 {
-    internal sealed class WirePairForm : Form
+    internal sealed class WirePairForm : Form, IThemedWindow
     {
         sealed class Attempt
         {
             internal readonly CancellationTokenSource Stop=new CancellationTokenSource();
             internal readonly TaskCompletionSource<bool> Approved=
                 new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal volatile WireChannel LiveChannel;
             internal bool Listening, Confirming;
         }
 
         readonly bool owner;
-        readonly ApplePalette colors=AppleTheme.CurrentPalette();
+        ApplePalette colors=AppleTheme.CurrentPalette();
         readonly Label heading, instructions, status;
         readonly TextBox code;
         readonly AppleButton primary, secondary;
@@ -28,6 +29,7 @@ namespace TableClipImg
         readonly Stopwatch clock=new Stopwatch();
         readonly Func<string> readText;
         readonly Action<string> writeText;
+        Icon ownedIcon;
         Attempt active;
         bool closed;
 
@@ -41,6 +43,12 @@ namespace TableClipImg
             Text="SnapDeck  ·  独立文件传输";
             FormBorderStyle=FormBorderStyle.FixedDialog;
             MaximizeBox=MinimizeBox=ShowIcon=false;
+            try
+            {
+                ownedIcon = AppleTheme.CreateSnapDeckIcon(32, true);
+                if (ownedIcon != null) { Icon = ownedIcon; ShowIcon = true; }
+            }
+            catch { }
             StartPosition=FormStartPosition.CenterScreen;
             AutoScaleDimensions=new SizeF(96,96);
             AutoScaleMode=AutoScaleMode.Dpi;
@@ -54,7 +62,7 @@ namespace TableClipImg
             Controls.Add(code);
             status=Caption(163,44,9.5f,colors.Accent);
             Caption(211,48,9.5f,colors.TextSecondary).Text=
-                "配对后，复制的普通文件会自动发给另一台电脑。每批最多 100 MiB，随时可在托盘解除配对。";
+                "配对后，复制的普通文件会自动加密发给另一台电脑。每批最多 100 MiB，随时可在托盘或工作台解除配对。";
             primary=MakeButton("",342,136,AppleButtonVariant.Primary);
             secondary=MakeButton(owner?"换新邀请":"粘贴邀请",207,124,AppleButtonVariant.Secondary);
             var help=MakeButton("如何自建中继",16,138,AppleButtonVariant.Ghost);
@@ -75,7 +83,20 @@ namespace TableClipImg
                 AppleTheme.ApplyWindowChrome(this,colors.IsDark);
                 if (owner) StartPair(); else code.Focus();
             };
-            FormClosed+=delegate { closed=true; CancelAttempt(); timer.Dispose(); };
+            FormClosed+=delegate {
+                closed=true;
+                CancelAttempt();
+                timer.Dispose();
+                if (ownedIcon != null) { try { ownedIcon.Dispose(); } catch { } ownedIcon = null; }
+            };
+        }
+
+        void IThemedWindow.ApplyTheme(bool dark)
+        {
+            if (colors.IsDark == dark) return;
+            var previous = colors;
+            colors = ApplePalette.Create(dark);
+            AppleTheme.RecolorDialog(this, previous, colors);
         }
 
         Label Caption(int y,int height,float size,Color color,FontStyle style=FontStyle.Regular)
@@ -97,7 +118,7 @@ namespace TableClipImg
         void ResetView()
         {
             heading.Text=owner?"配对本地电脑":"连接云电脑";
-            instructions.Text=owner?"将一次性邀请复制到本地电脑。右键本地 SnapDeck 托盘图标，打开「独立文件传输」并粘贴邀请。请保持本窗口打开。":
+            instructions.Text=owner?"将一次性邀请复制到本地电脑。右键本地 SnapDeck 托盘图标或打开工作台，进入「独立文件传输」并粘贴邀请。请保持本窗口打开。":
                 "在云电脑的「独立文件传输」中复制邀请，再粘贴到这里。只使用自己的邀请。没有私有中继时，请先查看自建说明。";
             code.TextAlign=HorizontalAlignment.Left;
             code.ReadOnly=owner;
@@ -193,6 +214,8 @@ namespace TableClipImg
             if (old!=null)
             {
                 old.Approved.TrySetResult(false);
+                var ch = old.LiveChannel;
+                if (ch != null) { Task.Run(new Func<Task>(ch.TryCloseGracefullyAsync)); }
                 old.Stop.Cancel();
             }
         }
@@ -232,6 +255,18 @@ namespace TableClipImg
             return owner?attempt.Approved.Task:Task.FromResult(true);
         }
 
+        static bool IsHttpForbidden(Exception error)
+        {
+            for (var ex=error;ex!=null;ex=ex.InnerException)
+            {
+                var web=ex as WebException;
+                if (web==null) continue;
+                var response=web.Response as HttpWebResponse;
+                if (response!=null && response.StatusCode==HttpStatusCode.Forbidden) return true;
+            }
+            return false;
+        }
+
         static string Explain(Exception error,bool host)
         {
             if (error is WireCertificateException) return WireTrust.Explain(error.Message);
@@ -269,20 +304,41 @@ namespace TableClipImg
             {
                 var initial=owner?WireIdentity.Invite():WireIdentity.Join(code.Text);
                 // Let the server release the previous owner's live slot.
-                if (refreshing) await Task.Delay(350,attempt.Stop.Token);
+                if (refreshing) await Task.Delay(250,attempt.Stop.Token);
                 attempt.Stop.Token.ThrowIfCancellationRequested();
-                WireIdentity paired;
-                using (var channel=new WireChannel())
-                    paired=await channel.Connect(initial,pin=>Confirm(attempt,pin),attempt.Stop.Token,delegate {
-                        if (owner) Post(attempt,delegate {
-                            attempt.Listening=true;
-                            code.Text=initial.Code;
-                            primary.Text="复制邀请";
-                            primary.Enabled=true;
-                            status.Text="中继已就绪，邀请有效期两分钟。";
-                            SelectCode();
-                        });
-                    });
+                WireIdentity paired = null;
+                for (int slotTry = 0; ; slotTry++)
+                {
+                    bool retrySlot = false;
+                    using (var channel=new WireChannel())
+                    {
+                        attempt.LiveChannel = channel;
+                        try
+                        {
+                            paired=await channel.Connect(initial,pin=>Confirm(attempt,pin),attempt.Stop.Token,delegate {
+                                if (owner) Post(attempt,delegate {
+                                    attempt.Listening=true;
+                                    code.Text=initial.Code;
+                                    primary.Text="复制邀请";
+                                    primary.Enabled=true;
+                                    status.Text="中继已就绪，邀请有效期两分钟。";
+                                    SelectCode();
+                                });
+                            });
+                            break;
+                        }
+                        catch (Exception retryEx)
+                        {
+                            attempt.LiveChannel = null;
+                            if (owner && slotTry == 0 && !attempt.Listening && IsHttpForbidden(retryEx))
+                                retrySlot = true;
+                            else
+                                throw;
+                        }
+                        finally { attempt.LiveChannel = null; }
+                    }
+                    if (retrySlot) await Task.Delay(400, attempt.Stop.Token);
+                }
                 if (closed || active!=attempt) return;
                 try { paired.Save(); }
                 catch (Exception ex)

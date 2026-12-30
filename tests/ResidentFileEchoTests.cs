@@ -40,7 +40,8 @@ namespace TableClipImg
                 "link-send","link-wechat","link-source-cut","link-no-content","link-wrong-size","link-cancel"})
                 test("F15 file link " + mode, delegate { Replay(mode); });
             foreach (string mode in new[]{"wire-chat","wire-local","wire-swap","wire-cut","wire-echo","wire-busy",
-                "wire-paste","wire-overwrite","wire-pause","wire-stale","wire-remote","wire-startup"})
+                "wire-paste","wire-overwrite","wire-pause","wire-stale","wire-remote","wire-startup",
+                "wire-vdi-empty","wire-vdi-hdrop","wire-early-chord"})
                 test("F16 independent " + mode,delegate { Replay(mode); });
         }
 
@@ -103,17 +104,44 @@ namespace TableClipImg
                     var files=WireBatch.Describe(Guid.NewGuid(),new[]{a},()=>false).Files;
                     ResidentTableTests.Owner="explorer";
                     ((Task)R.Call(tray,"BeginWireDelivery")).GetAwaiter().GetResult();
+                    long revBefore = (long)R.Field(peer, "revision");
                     if(mode=="wire-overwrite") W.Reset();
+                    if(mode=="wire-vdi-empty")
+                    {
+                        W.Reset();
+                        ResidentTableTests.Owner = "uSmartView_VDI_Client";
+                        R.Call(tray, "OnClipboardChanged");
+                        Fake.VirtualFile = true;
+                        R.Call(tray, "OnClipboardChanged");
+                        if ((long)R.Field(peer, "revision") != revBefore) throw new Exception("VDI transient empty cancelled wire");
+                    }
+                    if(mode=="wire-vdi-hdrop")
+                    {
+                        W.Reset();
+                        W.Owner = Fake.FileOwner;
+                        ResidentTableTests.Owner = "uSmartView_VDI_Client";
+                        W.SetBytesToClipboard(NativeClipboard.CF_HDROP, W.BuildSingleDropFilesPayload(b));
+                        R.Call(tray, "OnClipboardChanged");
+                        if ((long)R.Field(peer, "revision") != revBefore) throw new Exception("VDI CF_HDROP sync cancelled wire");
+                    }
+                    if(mode=="wire-early-chord")
+                    {
+                        R.Put(peer, "recvTotalBytes", 1000L);
+                        R.Put(peer, "recvDoneBytes", 450L);
+                        R.Call(tray, "OnPasteIntentDetected", PasteIntentKind.PasteChord);
+                        if (Fake.ToastCount != 1) throw new Exception("missing early paste feedback");
+                        R.Put(peer, "recvTotalBytes", 0L);
+                    }
                     if(mode=="wire-pause") cfg.Enabled=false;
                     if(mode=="wire-busy") Fake.DropBusyRemaining=2;
                     Func<bool> stale=()=>mode=="wire-stale";
                     var write=(Task<bool>)R.Call(tray,"PublishWireDelivery",files,stale);
                     while (!write.IsCompleted) pump.RunNext();
-                    bool yes=mode=="wire-paste" || mode=="wire-busy";
+                    bool yes=mode=="wire-paste" || mode=="wire-busy" || mode=="wire-vdi-empty" || mode=="wire-vdi-hdrop" || mode=="wire-early-chord";
                     if (write.Result!=yes || Fake.DropWriteCalls!=(yes?1:0) ||
                         (yes && Fake.PublishedDropPaths.Single()!=a)) throw new Exception("clipboard overwrite");
                 }
-                if (Fake.ToastCount!=0) throw new Exception("passive notice");
+                if (Fake.ToastCount!=(mode=="wire-early-chord"?2:0)) throw new Exception("passive notice");
             }
             finally
             {
@@ -125,7 +153,7 @@ namespace TableClipImg
 
         static void ReplayLink(string mode,TrayAppContext tray,R.QueueContext pump,Timer file,Timer retry,string root,byte[] bytes)
         {
-            var endpoint=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"link")).FullName,Guid.NewGuid().ToString("N"));
+            var endpoint=Path.Combine(Directory.CreateDirectory(Path.Combine(Fake.Root,"lk")).FullName,Guid.NewGuid().ToString("N"));
             Fake.LinkEndpoint=endpoint;
             Fake.Guest=mode=="link-guest" || mode=="link-send" || mode=="link-source-cut";
             Fake.Foreground=mode=="link-viewer"?"uSmartView_VDI_Client":"explorer";

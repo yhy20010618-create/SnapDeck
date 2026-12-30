@@ -9,9 +9,11 @@ namespace TableClipImg
     {
         private readonly AppSettings _settings;
         private readonly HotkeyManager _hotkeys;
-        private readonly Action _onSettingsChanged, _onCheckUpdates;
+        private readonly Action _onSettingsChanged, _onCheckUpdates, _onManageWire;
+        private readonly Func<string> _getWireLabel;
         private ApplePalette _pal;
         private AppearancePicker _appearancePicker;
+        private AppleButton _wireButton;
         private readonly Dictionary<HotkeyAction, AppleHotkeyPill> _pills = new Dictionary<HotkeyAction, AppleHotkeyPill>();
         private readonly Dictionary<HotkeyAction, Label> _conflictLabels = new Dictionary<HotkeyAction, Label>();
         private Bitmap _headerIconBmp;
@@ -20,13 +22,15 @@ namespace TableClipImg
         private readonly float _scale;
         private int S(float value) { return AppleTheme.S(value, _scale); }
 
-        public SettingsForm(AppSettings settings, HotkeyManager hotkeys, Action onSettingsChanged, Action onCheckUpdates, bool? overrideDarkMode = null)
-            : this(settings, hotkeys, onSettingsChanged, onCheckUpdates, overrideDarkMode, 0, Size.Empty) { }
+        public SettingsForm(AppSettings settings, HotkeyManager hotkeys, Action onSettingsChanged, Action onCheckUpdates, bool? overrideDarkMode = null,
+            Action onManageWire = null, Func<string> getWireLabel = null)
+            : this(settings, hotkeys, onSettingsChanged, onCheckUpdates, overrideDarkMode, 0, Size.Empty, onManageWire, getWireLabel) { }
 
         internal SettingsForm(AppSettings settings, HotkeyManager hotkeys, Action onSettingsChanged, Action onCheckUpdates,
-            bool? overrideDarkMode, float scale, Size workArea)
+            bool? overrideDarkMode, float scale, Size workArea, Action onManageWire = null, Func<string> getWireLabel = null)
         {
             _settings = settings; _hotkeys = hotkeys; _onSettingsChanged = onSettingsChanged; _onCheckUpdates = onCheckUpdates;
+            _onManageWire = onManageWire; _getWireLabel = getWireLabel;
             _pal = ApplePalette.Create(overrideDarkMode ?? AppleTheme.IsDarkMode());
 
             Text = "SnapDeck 工作台";
@@ -49,6 +53,11 @@ namespace TableClipImg
         internal void RefreshStatus()
         {
             _status.Text = (_settings.Enabled ? "运行中" : "已暂停") + (_status.Width < S(130) ? " · " : "    ·    ") + UpdateManager.FormatShortVersion(UpdateManager.GetCurrentVersion());
+            if (_wireButton != null && _getWireLabel != null)
+            {
+                string next = _getWireLabel();
+                if (!string.IsNullOrEmpty(next) && _wireButton.Text != next) _wireButton.Text = next;
+            }
             _status.Parent.Invalidate();
         }
 
@@ -184,7 +193,27 @@ namespace TableClipImg
             sw.CheckedChanged += delegate { onChange(sw.Checked); };
             card.Controls.Add(sw);
             card.Controls.Add(new WorkbenchTile(symbol) { Bounds = new Rectangle(px, y + (rowH - tile) / 2, tile, tile) });
-            Caption(card, title, 15, true, _pal.TextPrimary, tx, y + S(8), sx - tx - S(6), S(24));
+            int titleW = sx - tx - S(6);
+            if (symbol == WorkbenchSymbol.Bridge && sx - tx >= S(168))
+            {
+                int btnW = S(80), btnH = S(24), btnX = sx - S(8) - btnW;
+                titleW = btnX - tx - S(6);
+                string initWireText = _getWireLabel != null ? (_getWireLabel() ?? "独立传输") : "独立传输";
+                _wireButton = new AppleButton
+                {
+                    Palette = _pal,
+                    Variant = AppleButtonVariant.Secondary,
+                    DesignScale = _scale,
+                    CornerRadius = 8f,
+                    Text = initWireText,
+                    Font = UiFont(12, false),
+                    Bounds = new Rectangle(btnX, y + S(7), btnW, btnH),
+                    TabIndex = 10 + idx
+                };
+                _wireButton.Click += delegate { if (_onManageWire != null) { _onManageWire(); RefreshStatus(); } };
+                card.Controls.Add(_wireButton);
+            }
+            Caption(card, title, 15, true, _pal.TextPrimary, tx, y + S(8), titleW, S(23));
             if (sx - tx < S(195))
             {
                 switch (symbol)

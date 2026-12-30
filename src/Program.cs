@@ -7,10 +7,10 @@ using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("SnapDeck - 极速截图·贴图·高精度离线OCR·表格补图·跨机PPT与原文件直通·防卡键")]
-[assembly: AssemblyDescription("SnapDeck v3.4.2 · 截图、长截图、贴图、离线文字识别、在线表格转图与跨机直通，支持浅色、深色和跟随系统。")]
+[assembly: AssemblyDescription("SnapDeck v3.4.3 · 截图、长截图、贴图、离线文字识别、在线表格转图与高速独立跨机直通，支持浅色、深色和跟随系统。")]
 [assembly: AssemblyProduct("SnapDeck")]
-[assembly: AssemblyVersion("3.4.2.0")]
-[assembly: AssemblyFileVersion("3.4.2.0")]
+[assembly: AssemblyVersion("3.4.3.0")]
+[assembly: AssemblyFileVersion("3.4.3.0")]
 
 namespace TableClipImg
 {

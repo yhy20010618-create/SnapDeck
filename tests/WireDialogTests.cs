@@ -133,6 +133,12 @@ namespace TableClipImg
                 Check(connect.Enabled && code.Text==clip && connect.Text=="连接","paste same invitation again");
                 code.Select(1,3); Key(guest,Keys.Control|Keys.A); Key(guest,Keys.Control|Keys.C);
                 Check(copy==clip && code.SelectionLength==clip.Length,"guest select all and copy");
+                ((IThemedWindow)guest).ApplyTheme(true);
+                Check(guest.BackColor==ApplePalette.Create(true).WindowBg && code.BackColor==ApplePalette.Create(true).CardBg &&
+                    code.Text==clip && ((AppleButton)connect).Palette.IsDark,"live dark theme preserves invitation");
+                ((IThemedWindow)guest).ApplyTheme(false);
+                Check(guest.BackColor==ApplePalette.Create(false).WindowBg && code.Text==clip && !((AppleButton)connect).Palette.IsDark,
+                    "live light theme preserves invitation");
                 Call(guest,"Submit");
                 clip=WireIdentity.Invite().Code;
                 Key(guest,Keys.Control|Keys.V);
