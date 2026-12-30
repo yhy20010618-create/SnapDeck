@@ -1737,10 +1737,123 @@ namespace TableClipImg
             }
         }
 
+        WirePeer _wire;
+        bool _paired, _provisioned;
+        uint _wirePrevious, _wireExpected, _wireOffered;
+
         private void ConfigureFileLink()
         {
-            MappedFileTransfer.Configure(!_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled,
+            bool active=!_timersDisposed && _settings.Enabled && _settings.PptBridgeEnabled;
+            _provisioned=File.Exists(Path.Combine(AppSettings.DataDir,WireIdentity.OwnerName));
+            _paired=File.Exists(Path.Combine(AppSettings.DataDir,WireIdentity.PairName));
+            if (!active || !_paired) StopWire();
+            // No redirected volume discovery, markers or VDI file reads in paired mode.
+            MappedFileTransfer.Configure(active && !_paired && !_provisioned,
                 RemoteFilePasteBridge.IsCloudPcGuestEnvironment(), AppSettings.DataDir);
+            if (!active || !_paired || _wire!=null) return;
+            try
+            {
+                var peer=new WirePeer(WireIdentity.Restore(),null,BeginWireDelivery,PublishWireDelivery);
+                // Clipboard contents from before pairing, resume or startup are
+                // not a new request to transmit a file.
+                _wireOffered=NativeClipboard.GetClipboardSequenceNumber();
+                _wire=peer;
+                RemoteFilePasteBridge.IndependentFiles=true;
+                Task.Run(new Func<Task>(peer.Run));
+            }
+            catch (Exception ex) { AppLogger.Log("WIRE credentials unavailable "+ex.GetType().Name); }
+        }
+
+        void StopWire()
+        {
+            var peer=_wire;
+            _wire=null;
+            RemoteFilePasteBridge.IndependentFiles=false;
+            _wireExpected=_wirePrevious=_wireOffered=0;
+            if (peer!=null) peer.Dispose();
+        }
+
+        void ManageWire()
+        {
+            if (_paired)
+            {
+                string state=_wire==null?"已暂停或配对信息不可用":_wire.Status;
+                if (MessageBox.Show("当前状态　"+state+"\n\n解除后，这台电脑将停止独立文件传输。重新连接需要新邀请。\n\n现在解除配对吗？",
+                    "SnapDeck · 独立文件传输",MessageBoxButtons.YesNo,MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+                try { File.Delete(Path.Combine(AppSettings.DataDir,WireIdentity.PairName)); }
+                catch { MessageBox.Show("无法移除配对信息，请检查配置目录权限。","SnapDeck");return; }
+            }
+            else
+            {
+                if (!_settings.Enabled || !_settings.PptBridgeEnabled)
+                {
+                    MessageBox.Show("请先恢复运行，并在工作台开启跨机直通。","SnapDeck");return;
+                }
+                using (var form=new WirePairForm(_provisioned))
+                    if (form.ShowDialog()!=DialogResult.OK) return;
+            }
+            CancelPendingRemoteVirtualFileDispatch();
+            CancelPendingLockedFileShadow();
+            ConfigureFileLink();
+            UpdateUiState(_paired?"独立文件传输已配对":"已解除配对");
+        }
+
+        Task<bool> OnWireUi(Func<Task<bool>> work)
+        {
+            var result=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                _uiMarshal.BeginInvoke((MethodInvoker)async delegate {
+                    try { result.TrySetResult(!_timersDisposed && _wire!=null && await work()); }
+                    catch (Exception ex) { AppLogger.Log("WIRE clipboard "+ex.GetType().Name);result.TrySetResult(false); }
+                });
+            }
+            catch (InvalidOperationException) { result.TrySetResult(false); }
+            return result.Task;
+        }
+
+        Task BeginWireDelivery()
+        {
+            return OnWireUi(delegate {
+                // Retire only our own previous delivery. Never empty an unrelated copy.
+                if (_wirePrevious!=0 && NativeClipboard.GetOwnedSequence(_listener.Handle)==_wirePrevious &&
+                    Win32Native.OpenClipboardRetry(_listener.Handle,1,0))
+                {
+                    _isWritingOwnClipboard=true;
+                    try
+                    {
+                        if (NativeClipboard.GetOwnedSequence(_listener.Handle)==_wirePrevious && Win32Native.EmptyClipboard())
+                            _lastProcessedSequence=_lastOwnSequence=NativeClipboard.GetOwnedSequence(_listener.Handle);
+                    }
+                    finally { Win32Native.CloseClipboard();_isWritingOwnClipboard=false; }
+                }
+                _wireExpected=NativeClipboard.GetClipboardSequenceNumber();
+                UpdateUiState("正在接收文件");
+                return Task.FromResult(true);
+            });
+        }
+
+        Task<bool> PublishWireDelivery(RemoteFileMaterializeResult files,Func<bool> stale)
+        {
+            return OnWireUi(async delegate {
+                uint expected=NativeClipboard.GetClipboardSequenceNumber();
+                if (stale() || expected==0 || (expected!=_wireExpected &&
+                    !(NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName()) &&
+                    PptClipboardBridge.HasIncomingRemoteVirtualFile()))) return false;
+                CancelPendingRemoteVirtualFileDispatch();
+                CancelPendingRemoteImagePrefetch();
+                Func<bool> current=()=>!stale() && !_timersDisposed && _wire!=null && _settings.Enabled &&
+                    _settings.PptBridgeEnabled && NativeClipboard.GetClipboardSequenceNumber()==expected;
+                if (!await PublishLocalFilesAsync(files.LocalFilePaths,expected,current)) return false;
+                _wirePrevious=_shadowFolderSeq=_lastOwnSequence;
+                _shadowFolder=files.BatchDir;
+                _remoteFileBridgeCount++;
+                RemoteFilePasteBridge.RecordMaterializedRemoteFiles(files.Descriptors,files.ActualFileSizes,files.ActualFileSha256s);
+                UpdateUiState(RemoteFilePasteBridge.FormatTrayStatusText(files.LocalFilePaths,files.TotalBytes,files.ElapsedMs));
+                RemoteFilePasteBridge.CleanupStaleDropCacheBackground();
+                return true;
+            });
         }
 
         private void ApplyRuntimeSettings()
@@ -1968,14 +2081,16 @@ namespace TableClipImg
                 catch { UpdateUiState("无法打开副本文件夹"); }
             });
             var receivePptx = new ToolStripMenuItem("校验接收 PPTX", null, delegate { ReceiveVerifiedPptxAsync(); });
+            var independent=new ToolStripMenuItem("独立文件传输",null,delegate { ManageWire(); });
             menu.Opening += delegate {
+                independent.Text="独立文件传输  ·  "+(_wire!=null?_wire.Status:_paired?"管理配对":"配对电脑…");
                 revealCopy.Visible = CurrentShadowFolder() != null;
                 receivePptx.Visible = CanReceivePptx();
             };
             menu.Items.AddRange(new ToolStripItem[]
             {
                 _miStatus, new ToolStripSeparator(),
-                revealCopy, receivePptx,
+                independent, revealCopy, receivePptx,
                 _miCapture, _miPin, _miOcr, new ToolStripSeparator(),
                 new ToolStripMenuItem("打开工作台…", null, delegate { ShowSettingsDialog(); }) { Tag = VectorIcon.Settings }, miMore,
                 new ToolStripSeparator(), _miPause,
@@ -2286,6 +2401,7 @@ namespace TableClipImg
             if (_isWritingOwnClipboard) return;
             uint seq = NativeClipboard.GetClipboardSequenceNumber();
             if (seq == _lastOwnSequence) return;
+            if (seq!=0 && _wire!=null && seq==_wireOffered) return;
             if (seq != 0 && seq == _weChatCopySeq && Win32Native.GetClipboardOwner() == _weChatOwner) return;
             if (seq != 0 && seq == _localDropSeq && Win32Native.GetClipboardOwner() == _localDropOwner) return;
             // Multiple queued updates can observe one clipboard version. Keep the probe,
@@ -2318,6 +2434,8 @@ namespace TableClipImg
             // A transport may clear the clipboard and advertise the descriptor and stream
             // separately. Only a populated, unrelated copy ends the file echo window.
             bool incomingFile = PptClipboardBridge.HasIncomingRemoteVirtualFile();
+            if (_wire!=null && !((incomingFile || NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP)) &&
+                NativeClipboard.IsRemoteDesktopClipboardOwner(ownerNow))) _wire.LocalChange();
             if (!incomingFile && !NativeClipboard.IsClipboardFormatAvailable(NativeClipboard.CF_HDROP) &&
                 !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILEDESCRIPTORW) &&
                 !NativeClipboard.IsClipboardFormatAvailable(PptClipboardBridge.CF_FILECONTENTS) &&
@@ -2619,10 +2737,12 @@ namespace TableClipImg
             {
                 IntPtr owner = Win32Native.GetClipboardOwner();
                 if (seq == 0 || NativeClipboard.GetOwnedSequence(_listener.Handle) != seq) return;
-                await MappedFileTransfer.OfferAsync(paths, delegate {
+                Func<bool> stale=delegate {
                     return gen != Interlocked.Read(ref _lockedShadowGen) ||
                         NativeClipboard.GetClipboardSequenceNumber()!=seq || Win32Native.GetClipboardOwner()!=owner;
-                }, true);
+                };
+                if (_wire!=null) { _wire.Copy(paths,stale);return; }
+                await MappedFileTransfer.OfferAsync(paths,stale,true);
             }
             catch (Exception ex) { AppLogger.Log("FILE-LINK offer interrupted: "+ex.GetType().Name); }
         }
@@ -2685,8 +2805,17 @@ namespace TableClipImg
                     _localDropSeq = _lastProcessedSequence = triggerSeq;
                     if (busy && read < 4) continue;
                     if (busy) AppLogger.Log("LOCKED-SHADOW unavailable: clipboard read busy");
-                    if (count == 0 || !RemoteFilePasteBridge.IsCloudPcTransferSessionActive()) return;
+                    if (count == 0 || (_wire==null && !RemoteFilePasteBridge.IsCloudPcTransferSessionActive())) return;
                     break;
+                }
+                if (_wire!=null)
+                {
+                    if (!NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName()))
+                    {
+                        _wireOffered=triggerSeq;
+                        _wire.Copy(paths,stale);
+                    }
+                    return;
                 }
                 if (!NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName()) &&
                     await MappedFileTransfer.OfferAsync(paths, stale)) return;
@@ -4727,6 +4856,7 @@ namespace TableClipImg
         {
             if (_timersDisposed) return;
             _timersDisposed = true;
+            StopWire();
             MappedFileTransfer.Configure(false,false,null);
             CancelStagedTtlTimer();
             System.Windows.Forms.Timer[] timers = { _debounceTimer, _remoteVirtualFileDebounceTimer, _hostFileDwellTimer, _fileWriteRetryTimer, _remoteImagePrefetchDebounceTimer, _projectionRetryTimer, _ctrlTabCheckTimer, _tabTitleWatchTimer, _updateTimer };

@@ -39,6 +39,88 @@ namespace TableClipImg
             foreach (string mode in new[]{"link-host","link-guest","link-busy","link-overwrite","link-recopy","link-viewer",
                 "link-send","link-wechat","link-source-cut","link-no-content","link-wrong-size","link-cancel"})
                 test("F15 file link " + mode, delegate { Replay(mode); });
+            foreach (string mode in new[]{"wire-chat","wire-local","wire-swap","wire-cut","wire-echo","wire-busy",
+                "wire-paste","wire-overwrite","wire-pause","wire-stale","wire-remote","wire-startup"})
+                test("F16 independent " + mode,delegate { Replay(mode); });
+        }
+
+        static void ReplayWire(string mode,TrayAppContext tray,R.QueueContext pump,string root,byte[] bytes,AppSettings cfg)
+        {
+            // Deliberately no mapped endpoint, remote viewer, virtual file or network.
+            var peer=new WirePeer(null,root,null,null);
+            Fake.Guest=false;
+            Fake.Foreground="explorer";
+            Fake.VirtualFile=false;
+            W.Owner=Fake.FileOwner;
+            R.Put(tray,"_wire",peer);
+            F.IndependentFiles=true;
+            F.SetCloudPcTransferSessionOverrideForTest(false);
+            try
+            {
+                var a=Path.Combine(root,"A.pptx");
+                var b=Path.Combine(root,"B.pptx");
+                File.WriteAllBytes(a,Presentation(bytes));
+                bytes[2]^=1;
+                File.WriteAllBytes(b,Presentation(bytes));
+                bool chat=mode=="wire-chat", blocked=mode=="wire-cut" || mode=="wire-echo" || mode=="wire-startup";
+                if (chat || blocked || mode=="wire-local" || mode=="wire-swap")
+                {
+                    ResidentTableTests.Owner=chat?"Weixin":mode=="wire-echo"?"uSmartView_VDI_Client":"explorer";
+                    Action<string> copy=path=>{
+                        W.Reset(); W.Owner=Fake.FileOwner;
+                        W.SetBytesToClipboard(NativeClipboard.CF_HDROP,W.BuildSingleDropFilesPayload(path));
+                        W.SetBytesToClipboard(F.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(mode=="wire-cut"?2u:1u));
+                        if (mode=="wire-startup") R.Put(tray,"_wireOffered",W.Seq);
+                        R.Call(tray,"OnClipboardChanged");
+                        while ((uint)R.Field(tray,"_readingFileSeq")!=0) pump.RunNext();
+                    };
+                    copy(a);
+                    var first=(WirePeer.Offer)R.Field(peer,"selected");
+                    if (blocked ? first!=null : first==null || first.Stale() ||
+                        !File.ReadAllBytes(first.Paths.Single()).SequenceEqual(File.ReadAllBytes(a))) throw new Exception("wrong offer");
+                    if (mode=="wire-swap")
+                    {
+                        copy(b);
+                        var second=(WirePeer.Offer)R.Field(peer,"selected");
+                        if (!first.Retired.Task.IsCompleted || second==null || second.Paths.Single()!=b) throw new Exception("old offer");
+                    }
+                    if (Fake.DropWriteCalls!=(chat?1:0)) throw new Exception("local clipboard changed");
+                }
+                else if (mode=="wire-remote")
+                {
+                    ResidentTableTests.Owner="ElinkClipboard";
+                    Fake.VirtualFile=true;
+                    var spec=new MockVirtualFileSpec {Bytes=new byte[400],StreamMaxChunk=1,
+                        Descriptor=new RemoteVirtualFileDescriptor{RawFileName="A.pptx",HasFileSize=true,ExpectedSize=200}};
+                    int reads=0;
+                    spec.OnStreamChunkRead=n=>Interlocked.Increment(ref reads);
+                    W.Source=new MockMultiFileDataObject(new List<MockVirtualFileSpec>{spec});
+                    var dispatch=F.DispatchRemoteVirtualFileStaAsync(false,()=>false,null,4000,2000,root,true,false,true,false,null,W.Seq).Result;
+                    if (reads!=0 || dispatch.Kind!=RemoteVirtualFileKind.Cancelled) throw new Exception("native file read");
+                }
+                else
+                {
+                    var files=WireBatch.Describe(Guid.NewGuid(),new[]{a},()=>false).Files;
+                    ResidentTableTests.Owner="explorer";
+                    ((Task)R.Call(tray,"BeginWireDelivery")).GetAwaiter().GetResult();
+                    if(mode=="wire-overwrite") W.Reset();
+                    if(mode=="wire-pause") cfg.Enabled=false;
+                    if(mode=="wire-busy") Fake.DropBusyRemaining=2;
+                    Func<bool> stale=()=>mode=="wire-stale";
+                    var write=(Task<bool>)R.Call(tray,"PublishWireDelivery",files,stale);
+                    while (!write.IsCompleted) pump.RunNext();
+                    bool yes=mode=="wire-paste" || mode=="wire-busy";
+                    if (write.Result!=yes || Fake.DropWriteCalls!=(yes?1:0) ||
+                        (yes && Fake.PublishedDropPaths.Single()!=a)) throw new Exception("clipboard overwrite");
+                }
+                if (Fake.ToastCount!=0) throw new Exception("passive notice");
+            }
+            finally
+            {
+                peer.Dispose();
+                F.IndependentFiles=false;
+                F.SetCloudPcTransferSessionOverrideForTest(null);
+            }
         }
 
         static void ReplayLink(string mode,TrayAppContext tray,R.QueueContext pump,Timer file,Timer retry,string root,byte[] bytes)
@@ -391,6 +473,11 @@ namespace TableClipImg
                 var start = DateTime.UtcNow.AddMinutes(-1);
                 byte[] bytes = new byte[mode == "empty-doc" ? 0 : repeat || wechat ? 87822 : 14009];
                 new Random(3320).NextBytes(bytes);
+                if (mode.StartsWith("wire-"))
+                {
+                    ReplayWire(mode,tray,pump,root,bytes,cfg);
+                    return;
+                }
                 if (mode.StartsWith("link-"))
                 {
                     ReplayLink(mode,tray,pump,file,retry,root,bytes);

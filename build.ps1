@@ -59,6 +59,7 @@ try {
         "/out:$outExe"
         '/r:System.dll'
         '/r:System.Core.dll'
+        '/r:System.Security.dll'
         '/r:System.Drawing.dll'
         '/r:System.IO.Compression.dll'
         '/r:System.IO.Compression.FileSystem.dll'
@@ -71,6 +72,7 @@ try {
         "/r:$wpfDir\UIAutomationClient.dll"
         "/r:$wpfDir\UIAutomationTypes.dll"
         "/r:$winMeta\Windows.Foundation.winmd"
+        "/r:$winMeta\Windows.Security.winmd"
         "/r:$winMeta\Windows.Globalization.winmd"
         "/r:$winMeta\Windows.Graphics.winmd"
         "/r:$winMeta\Windows.Media.winmd"
@@ -91,7 +93,7 @@ try {
         $args += $testFiles
     }
 
-    Write-Output "Building SnapDeck v3.3.24 ($outExe, WithTests=$WithTests) ..."
+    Write-Output "Building SnapDeck v3.4.0 ($outExe, WithTests=$WithTests) ..."
     & $csc @args
     if ($LASTEXITCODE -ne 0) {
         throw "csc failed with exit code $LASTEXITCODE"

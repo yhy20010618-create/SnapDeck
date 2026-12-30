@@ -85,5 +85,12 @@ with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
         assert len(files) == 1 and files[0]["name"] == first.name
         assert bytes(files[0]["data"]) == first.read_bytes()
         print(f"PASS Chrome paste {i+2} (link): locked file, broken native stream, correct bytes")
+        subprocess.run([probe, "wire", first], check=True, timeout=25)
+        page.keyboard.press("Control+v")
+        page.wait_for_function("n => window.files.length >= n", arg=i + 3, timeout=8000)
+        files = page.evaluate("() => window.files.at(-1)")
+        assert len(files) == 1 and files[0]["name"] == first.name
+        assert bytes(files[0]["data"]) == first.read_bytes()
+        print(f"PASS Chrome paste {i+3} (wire): locked PPTX over encrypted relay without virtual files or drive")
     finally:
         browser.close()

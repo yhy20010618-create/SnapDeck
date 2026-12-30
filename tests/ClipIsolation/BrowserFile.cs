@@ -106,6 +106,64 @@ internal static class BrowserFile
         Console.WriteLine("PASS Windows virtual files in one guest session: " + paths.Length);
     }
 
+    static void WirePaste(string path,object receiver,ClipboardListenerWindow source,ClipboardListenerWindow output)
+    {
+        const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Instance;
+        var type=typeof(TrayAppContext);
+        var sender=FormatterServices.GetUninitializedObject(type);
+        var creds=type.Assembly.GetType("TableClipImg.WireIdentity",true);
+        var peer=type.Assembly.GetType("TableClipImg.WirePeer",true);
+        string url=Environment.GetEnvironmentVariable("WIRE_TEST_ENDPOINT");
+        string owner=Environment.GetEnvironmentVariable("WIRE_TEST_OWNER");
+        Require(url.StartsWith("ws://127.0.0.1:") && owner.Length==64,"loopback fixture");
+        byte[] secret=Guid.NewGuid().ToByteArray().Concat(Guid.NewGuid().ToByteArray()).ToArray();
+        Func<string,object> identity=token=>Activator.CreateInstance(creds,flags,null,new object[]{url,token,secret},null);
+        Func<Task> start=()=> (Task)type.GetMethod("BeginWireDelivery",flags).Invoke(receiver,null);
+        Func<RemoteFileMaterializeResult,Func<bool>,Task<bool>> publish=(files,cancel)=>
+            (Task<bool>)type.GetMethod("PublishWireDelivery",flags).Invoke(receiver,new object[]{files,cancel});
+        Func<string,IDisposable> make=token=>(IDisposable)Activator.CreateInstance(peer,flags,null,
+            new object[]{identity(token),null,start,publish},null);
+        using (var cloud=make(owner))
+        using (var local=make(null))
+        using (var marshal=new Control())
+        using (var timer=new System.Windows.Forms.Timer())
+        using (var icon=new NotifyIcon())
+        using (var status=new ToolStripMenuItem())
+        using (var editor=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+        {
+            Require(marshal.Handle!=IntPtr.Zero,"marshal window");
+            type.GetField("_uiMarshal",flags).SetValue(receiver,marshal);
+            type.GetField("_remoteImagePrefetchDebounceTimer",flags).SetValue(receiver,timer);
+            type.GetField("_trayIcon",flags).SetValue(receiver,icon);
+            type.GetField("_miStatus",flags).SetValue(receiver,status);
+            type.GetField("_settings",flags).SetValue(sender,new AppSettings {Enabled=true,PptBridgeEnabled=true});
+            type.GetField("_listener",flags).SetValue(sender,source);
+            type.GetField("_wire",flags).SetValue(sender,cloud);
+            type.GetField("_wire",flags).SetValue(receiver,local);
+            peer.GetMethod("Run",flags).Invoke(cloud,null);
+            peer.GetMethod("Run",flags).Invoke(local,null);
+            var sw=Stopwatch.StartNew();
+            Func<IDisposable,bool> online=instance=>(bool)peer.GetProperty("Online",flags).GetValue(instance);
+            while ((!online(cloud)||!online(local)) && sw.ElapsedMilliseconds<8000)
+            { Application.DoEvents();Thread.Sleep(3); }
+            Require(online(cloud) && online(local),"pair connected");
+            Require((bool)Native("OpenClipboardRetry",source.Handle,10,10),"open local copy");
+            try
+            {
+                Require((bool)Native("EmptyClipboard"),"clear previous test");
+                Set(NativeClipboard.CF_HDROP,RemoteFilePasteBridge.BuildMultiDropFilesPayload(new[]{path}));
+                Set(RemoteFilePasteBridge.CF_PREFERRED_DROPEFFECT,BitConverter.GetBytes(1u));
+            }
+            finally { Native("CloseClipboard"); }
+            type.GetMethod("StartLocalFileCopyAsync",flags).Invoke(sender,new object[]{NativeClipboard.GetClipboardSequenceNumber()});
+            while ((IntPtr)Native("GetClipboardOwner")!=output.Handle && sw.ElapsedMilliseconds<14000)
+            { Application.DoEvents();Thread.Sleep(3); }
+            Require((IntPtr)Native("GetClipboardOwner")==output.Handle,"wire never reached Windows clipboard");
+            var landed=Clipboard.GetFileDropList().Cast<string>().Single();
+            Require(landed!=path && File.ReadAllBytes(landed).SequenceEqual(File.ReadAllBytes(path)),"wire bytes");
+        }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -126,6 +184,11 @@ internal static class BrowserFile
             var tray = FormatterServices.GetUninitializedObject(type);
             type.GetField("_settings", flags).SetValue(tray, new AppSettings { Enabled = true, PptBridgeEnabled = true });
             type.GetField("_listener", flags).SetValue(tray, output);
+            if (args[0]=="wire")
+            {
+                WirePaste(path,tray,source,output);
+                return 0;
+            }
             if (args[0]=="receive" || args[0]=="verify" || args[0]=="link")
             {
                 ReceivePair(paths, tray, source, output, args[0]=="verify", args[0]=="link");

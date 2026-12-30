@@ -132,6 +132,7 @@ namespace TableClipImg
         private const long SyncHashMaxBatchBytes = 2L * 1024L * 1024L;
 
         public const long MaxBatchTotalBytes = 100L * 1024L * 1024L, MaxCacheTotalBytes = 300L * 1024L * 1024L;
+        internal static volatile bool IndependentFiles;
         public const int StreamChunkBytes = 256 * 1024, MaxFilesPerBatch = 128;
         public const int DefaultChunkStallTimeoutMs = 12000, DefaultBatchTotalTimeoutMs = 60000, SlowNoticeThresholdMs = 400, CacheAlwaysKeepNewestBatches = 2;
 
@@ -1919,6 +1920,11 @@ namespace TableClipImg
                         }
                     }
 
+                    // Packed slide selections above still use the original format.
+                    // A paired file transfer never consumes a second native stream.
+                    if (IndependentFiles && checkActiveOutgoingEcho &&
+                        NativeClipboard.IsRemoteDesktopClipboardOwner(NativeClipboard.GetClipboardOwnerProcessName()))
+                        return CancelDispatch(null);
                     // The VDI clipboard only supplies the selection. A matched peer
                     // never needs FileContents, even for Explorer or a locked file.
                     if (attempt==0 && expectedSequence.HasValue && checkActiveOutgoingEcho && ownerBefore!=IntPtr.Zero)

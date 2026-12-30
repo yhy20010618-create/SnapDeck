@@ -39,10 +39,15 @@ jobs:
         run: .\tests\ClipIsolation\Run.ps1 -ScaledPptLimit
       - name: Resident process simulation
         run: python -B tests/run-resident-isolation.py
+      - name: Encrypted file transfer over an ephemeral private relay
+        run: |
+          python -m pip install --only-binary=:all: websockets==15.0.1
+          if ($LASTEXITCODE) { throw 'Relay dependency install failed' }
+          python -B tests/wire-loopback.py test
       - name: Native file clipboard to Chrome on disposable Windows
         run: |
           & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:dist\SnapDeck.exe /out:dist\BrowserFile.exe tests\ClipIsolation\BrowserFile.cs
           if ($LASTEXITCODE) { throw 'Clipboard test build failed' }
           python -m pip install --only-binary=:all: playwright==1.55.0
           if ($LASTEXITCODE) { throw 'Playwright install failed' }
-          python -B tests/browser-file-paste.py
+          python -B tests/wire-loopback.py browser

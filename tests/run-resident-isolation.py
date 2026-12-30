@@ -74,6 +74,8 @@ def isolate(name, s):
         s = s.replace('return GetProcessNameFromWindow(Win32Native.GetClipboardOwner());', 'return ResidentTableTests.Owner;')
         s = s.replace('return GetProcessNameFromWindow(Win32Native.GetForegroundWindow());', 'return ResidentFakes.Foreground;')
     if name == 'TrayAppContext':
+        s = body(s, 'Task<bool> OnWireUi(', 'return work();')
+        s = s.replace('Win32Native.OpenClipboardRetry(_listener.Handle,1,0)', 'Win32Native.OpenClipboardRetry(IntPtr.Zero,1,0)')
         s = s.replace('_trayIcon.ShowBalloonTip(', 'ResidentTableTests.Balloon(')
         s = s.replace('Task.Delay(TsvGraceMs)', 'ResidentTableTests.Delay(TsvGraceMs)')
         s = s.replace('FastGdiTableRenderer.RenderTableHtml(htmlCopy,', 'ResidentTableTests.Render(htmlCopy,')
@@ -140,11 +142,11 @@ def compile_suite(root, tmp):
         'out System.Runtime.InteropServices.ComTypes.IEnumFORMATETC e) { throw new NotSupportedException(); }'
         + fixture + '}}', encoding='utf-8-sig')
     exe = tmp / (tmp.name + '.exe')
-    refs = ['System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll',
+    refs = ['System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.Security.dll',
             'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll']
     refs += [NET / ('System.' + n + '.dll') for n in ('Runtime', 'Runtime.WindowsRuntime', 'Runtime.InteropServices.WindowsRuntime')]
     refs += [NET / 'WPF' / (n + '.dll') for n in ('WindowsBase', 'UIAutomationClient', 'UIAutomationTypes')]
-    refs += [WIN / 'System32/WinMetadata' / ('Windows.' + n + '.winmd') for n in ('Foundation', 'Globalization', 'Graphics', 'Media', 'Storage')]
+    refs += [WIN / 'System32/WinMetadata' / ('Windows.' + n + '.winmd') for n in ('Foundation', 'Globalization', 'Graphics', 'Media', 'Storage', 'Security')]
     refs += [root / 'vendor' / ('Microsoft.Web.WebView2.' + n + '.dll') for n in ('Core', 'WinForms')]
     icon = root / 'assets' / 'icon' / '256.png'
     artwork = [f'/resource:{icon},SnapDeck.png'] if icon.is_file() else []

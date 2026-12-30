@@ -1,0 +1,225 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Diagnostics;
+using System.Collections.Generic;
+
+namespace TableClipImg
+{
+    // In-process endpoints use the actual Windows crypto provider and an isolated
+    // drop folder. No system clipboard, keystrokes, installed secrets or UI.
+    public static class WireTransferTests
+    {
+        static int passed;
+        static void Check(bool ok,string name)
+        {
+            if (!ok) throw new InvalidDataException(name);
+            Console.WriteLine("PASS wire "+name);
+            passed++;
+        }
+
+        static async Task Until(Func<bool> ready,int ms=12000)
+        {
+            var sw=Stopwatch.StartNew();
+            while (!ready())
+            {
+                if (sw.ElapsedMilliseconds>ms) throw new TimeoutException("condition failed");
+                await Task.Delay(40);
+            }
+        }
+
+        static async Task<bool> Denied(WireIdentity id)
+        {
+            using (var deadline=new CancellationTokenSource(5000))
+            using (var wrong=new WireChannel())
+            {
+                try { await wrong.Connect(id,null,deadline.Token); return false; }
+                catch (System.Net.WebSockets.WebSocketException) { return true; }
+            }
+        }
+
+        static async Task Test(string path)
+        {
+            var id=WireIdentity.Invite();
+            var join=WireIdentity.Join(id.Code);
+            Check(!id.Code.Contains(id.Owner) && !join.IsOwner,"invitation excludes owner credential");
+            WireIdentity host,guest;
+            string one=null,two=null;
+            using (var deadline=new CancellationTokenSource(15000))
+            using (var first=new WireChannel())
+            using (var second=new WireChannel())
+            {
+                var wait=first.Connect(id,pin=>{one=pin;return Task.FromResult(true);},deadline.Token);
+                await Task.Delay(550);
+                if (wait.IsFaulted) await wait;
+                Check(await Denied(new WireIdentity(id.Endpoint.AbsoluteUri,null,new byte[32])),"unapproved client blocked during pairing");
+                var connect=second.Connect(join,pin=>{two=pin;return Task.FromResult(true);},deadline.Token);
+                await Task.WhenAll(wait,connect);
+                host=wait.Result;
+                guest=connect.Result;
+                Check(one==two && one.Length==6,"same confirmation number");
+                Check(host.Secret.SequenceEqual(guest.Secret) && !host.Secret.SequenceEqual(id.Secret),"rotated device key");
+                host.Save();
+                var stored=WireIdentity.Restore();
+                Check(stored.IsOwner && stored.Secret.SequenceEqual(host.Secret),"owner protected storage");
+                File.Delete(Path.Combine(path,WireIdentity.PairName));
+                guest.Save();
+                Check(!WireIdentity.Restore().IsOwner,"companion never inherits owner credential");
+                File.Delete(Path.Combine(path,WireIdentity.PairName));
+            }
+            await Task.Delay(700);
+            var drop=Path.Combine(path,"wire-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(drop);
+            try { Negative(drop);await SendFiles(path,drop,host,guest,join); }
+            finally { if (Directory.Exists(drop)) RemoteFilePasteBridge.SafeDeleteDirectory(drop); }
+        }
+
+        static void Negative(string drop)
+        {
+            var path=Path.Combine(drop,"test.bin");
+            File.WriteAllBytes(path,new byte[128]);
+            var id=Guid.NewGuid();
+            var src=WireBatch.Describe(id,new[]{path},()=>false);
+            var manifest=src.Manifest();
+            var data=WireBatch.Packet(WireOp.Data,id,128);
+            using (var batch=WireBatch.Begin(id,manifest,drop))
+            {
+                Check(!batch.Verify(()=>false),"truncated file rejected");
+                data[35]^=1;
+                batch.Append(data);
+                Check(!batch.Verify(()=>false),"equal length corruption rejected");
+                bool excess=false;
+                try { batch.Append(data); } catch (InvalidDataException) { excess=true; }
+                Check(excess,"excess bytes rejected");
+            }
+            foreach (var name in new[]{"../a.bin","CON.bin","test.url","x:y.txt","x.lnk"})
+            {
+                src.Files.Descriptors[0].RawFileName=name;
+                bool denied=false;
+                try { using (var bad=WireBatch.Begin(id,src.Manifest(),drop)) {} }
+                catch (InvalidDataException) { denied=true; }
+                Check(denied,"invalid leaf rejected "+name);
+            }
+            src.Files.Descriptors[0].RawFileName="test.bin";
+            src.Files.ActualFileSizes[0]=RemoteFilePasteBridge.MaxBatchTotalBytes+1;
+            bool huge=false;
+            try { using (var bad=WireBatch.Begin(id,src.Manifest(),drop)) {} }
+            catch (InvalidDataException) { huge=true; }
+            Check(huge && Directory.GetDirectories(drop).Length==0,"over-limit and clean failed batches");
+        }
+
+        static async Task SendFiles(string path,string drop,WireIdentity host,WireIdentity guest,WireIdentity invitation)
+        {
+            string sample=Path.Combine(path,"synthetic.pptx");
+            string file=Path.Combine(drop,File.Exists(sample)?"打开中的汇报 (4).pptx":"打开中的文件 (4).bin");
+            byte[] bytes=new byte[3336609];
+            new Random(12).NextBytes(bytes);
+            if (File.Exists(sample)) bytes=File.ReadAllBytes(sample);
+            File.WriteAllBytes(file,bytes);
+            RemoteFileMaterializeResult arrived=null;
+            int count=0,fail=0,started=0;
+            Action onBegin=null;
+            Func<RemoteFileMaterializeResult,Func<bool>,Task<bool>> publish=(batch,stale)=>{
+                if (stale()) return Task.FromResult(false);
+                if (Interlocked.Exchange(ref fail,0)>0) return Task.FromResult(false);
+                Interlocked.Exchange(ref arrived,batch);
+                Interlocked.Increment(ref count);
+                return Task.FromResult(true);
+            };
+            Func<Task> begin=()=>{
+                Interlocked.Increment(ref started);
+                var callback=Interlocked.Exchange(ref onBegin,null);
+                if (callback!=null) callback();
+                return Task.FromResult(true);
+            };
+            using (var cloud=new WirePeer(host,drop,begin,publish))
+            using (var pc=new WirePeer(guest,drop,begin,publish))
+            {
+                Task a=cloud.Run();
+                await Task.Delay(600);
+                Check(await Denied(invitation),"old invitation not a device token");
+                Task b=pc.Run();
+                await Until(()=>cloud.Online && pc.Online);
+                Check(true,"authenticated connection");
+                using (var editor=new FileStream(file,FileMode.Open,FileAccess.ReadWrite,FileShare.Read))
+                {
+                    foreach (var sender in new[]{cloud,pc})
+                    {
+                        int prev=count;
+                        var clock=Stopwatch.StartNew();
+                        sender.Copy(new[]{file},()=>false);
+                        await Until(()=>Volatile.Read(ref count)>prev,40000);
+                        Check(File.ReadAllBytes(arrived.LocalFilePaths.Single()).SequenceEqual(bytes),
+                            (sender==cloud?"down":"up")+" 3336609 locked bytes "+clock.ElapsedMilliseconds+"ms");
+                        if (File.Exists(sample)) File.Copy(arrived.LocalFilePaths.Single(),Path.Combine(path,sender==cloud?"down.pptx":"up.pptx"),true);
+                        await Until(()=>sender.Status=="对方已接收");
+                        arrived.Discard();
+                    }
+                }
+                string other=Path.Combine(drop,"second.docx");
+                byte[] second=new byte[87000];
+                new Random(48).NextBytes(second);
+                File.WriteAllBytes(other,second);
+                int last=count;
+                onBegin=()=>cloud.Copy(new[]{other},()=>false);
+                cloud.Copy(new[]{file},()=>false);
+                await Until(()=>count>last);
+                Check(count==last+1 && File.ReadAllBytes(arrived.LocalFilePaths.Single()).SequenceEqual(second),"A replaced by B mid-flight");
+                await Until(()=>cloud.Status=="对方已接收");
+                arrived.Discard();
+                int starts=started;
+                fail=1; last=count;
+                cloud.Copy(new[]{other},()=>false);
+                await Until(()=>count>last);
+                await Until(()=>cloud.Status=="对方已接收");
+                Check(started==starts+2 && count==last+1,"retry and single publication");
+                arrived.Discard();
+                string twin=Directory.CreateDirectory(Path.Combine(drop,"same")).FullName;
+                string twinFile=Path.Combine(twin,Path.GetFileName(other));
+                File.WriteAllBytes(twinFile,new byte[]{2,3,9});
+                last=count;
+                pc.Copy(new[]{other,twinFile},()=>false);
+                await Until(()=>count>last);
+                Check(arrived.LocalFilePaths.Distinct().Count()==2 &&
+                    File.ReadAllBytes(arrived.LocalFilePaths[1]).SequenceEqual(new byte[]{2,3,9}),"same-name multi-selection");
+                await Until(()=>pc.Status=="对方已接收");
+                arrived.Discard();
+                last=count;
+                onBegin=pc.LocalChange;
+                cloud.Copy(new[]{other},()=>false);
+                await Until(()=>cloud.Status.StartsWith("未送达"));
+                Check(count==last,"local clipboard supersedes pending and retries");
+                // Remove the receiving endpoint during the first chunk, reconnect
+                // with the paired identity and require the exact same selection.
+                onBegin=pc.Dispose;
+                cloud.Copy(new[]{file},()=>false);
+                await Until(()=>b.IsCompleted);
+                await b;
+                await Until(()=>!cloud.Online);
+                using (var back=new WirePeer(guest,drop,begin,publish))
+                {
+                    Task run=back.Run();
+                    await Until(()=>count>last,30000);
+                    Check(count==last+1 && File.ReadAllBytes(arrived.LocalFilePaths.Single()).SequenceEqual(bytes),"reconnect after interrupted transfer");
+                    await Until(()=>cloud.Status=="对方已接收");
+                    arrived.Discard();
+                    cloud.Dispose();
+                    await Until(()=>!back.Online);
+                    Check(true,"owner revocation disconnects companion");
+                    back.Dispose();
+                    await Task.WhenAll(a,run);
+                }
+            }
+        }
+
+        public static void Run(string temp)
+        {
+            typeof(AppSettings).GetField("_cachedDataDir",BindingFlags.Static|BindingFlags.NonPublic).SetValue(null,temp);
+            Test(temp).GetAwaiter().GetResult();
+            Console.WriteLine("WIRE PASS "+passed);
+        }
+    }
+}

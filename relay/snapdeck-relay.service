@@ -1,0 +1,28 @@
+[Unit]
+Description=SnapDeck private two-device relay
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/snapdeck-relay
+EnvironmentFile=/etc/snapdeck-relay.env
+ExecStart=/usr/bin/python3 -B /opt/snapdeck-relay/relay.py 17864
+DynamicUser=yes
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=96M
+TasksMax=16
+LimitNOFILE=256
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
