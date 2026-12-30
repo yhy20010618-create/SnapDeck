@@ -2238,13 +2238,19 @@ namespace TableClipImg
                 Call(ctx, "RunSilentOcrAsync", image, Point.Empty);
                 if (mode == "engine" || mode == "language" || mode == "blank")
                 {
-                    q.RunNext();
+                    // A fast fake can finish before await yields. The completion notice is
+                    // then already on this thread and no callback is queued.
+                    if (ResidentFakes.Notice.Length == 0) q.RunNext();
                     Check(ResidentFakes.Writes == 0 && ResidentFakes.Notice.Contains(mode == "engine" ? "失败" : mode == "language" ? "语言包" : "未识别"), ResidentFakes.Notice);
                     return;
                 }
                 Check(ResidentFakes.Started.Wait(3000), "OCR did not start");
-                if (mode == "later-failure") { Call(ctx, "RunSilentOcrAsync", new Bitmap(33,24), Point.Empty); q.RunNext(); }
-                if (mode == "repeat") { Call(ctx, "RunSilentOcrAsync", new Bitmap(32,24), Point.Empty); q.RunNext(); }
+                if (mode == "later-failure" || mode == "repeat")
+                {
+                    Call(ctx, "RunSilentOcrAsync", new Bitmap(mode == "repeat" ? 32 : 33,24), Point.Empty);
+                    if (ResidentFakes.Notice.Length == 0) q.RunNext();
+                    Check(ResidentFakes.Notice.Contains(mode == "repeat" ? "已复制" : "失败"), "second OCR did not complete");
+                }
                 if (mode == "copy") ResidentFakes.Sequence++;
                 if (mode == "copy-at-open") ResidentFakes.CopyWhileOpening = true;
                 if (mode == "pause") settings.Enabled = false;
